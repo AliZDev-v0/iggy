@@ -217,6 +217,8 @@ Beyond streams, topics, and messages, the client exposes consumer groups, partit
 
 `PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies. The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`.
 
+`commit(checkpoint)` stores the offset of a message that the reader or consumer delivered. `storeOffset(partitionId, offset)` stores any offset, such as one restored from an external checkpoint, and can move the stored offset back. Under `CommitPolicy.onRead()` it also moves the read position of the partition, as `seek` to the next offset does.
+
 TCP retains uncertain mutation identities. Keep the client and use `resolveOperation` or `abandonOperation` when an exception reports a retained operation. An uncertain committing poll blocks progress for its partition until abandonment. HTTP supports standalone consumers and deferred reads, but not consumer group membership.
 
 The TCP builders accept `fromConnectionString`. Only `iggy://` and `iggy+tcp://`, username/password credentials, `tls` and `tls_ca_file` are supported. PAT connection strings and additional options are rejected. The builder also exposes shutdown quiet-period configuration for applications that need prompt close.

@@ -53,6 +53,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -315,6 +316,72 @@ public final class PartitionReader implements AutoCloseable {
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
+                })
+                .thenCompose(store -> store)
+                .whenComplete((ignored, error) -> complete(result, error));
+        return result;
+    }
+
+    /**
+     * Stores {@code offset} for {@code partitionId}, such as an offset that the application kept outside the reader.
+     * Unlike {@link #commit}, the offset needs no delivered message, and it can move the stored offset back. The store
+     * names the history of the last message that this reader delivered from the partition, so it fails on a recreated
+     * partition or under another owner until a message of the new history is delivered. Before a delivery, and for a
+     * partition that this reader does not read, it names no history. A store whose outcome stays unknown fails the
+     * call, and the reader releases it in the client, so a retry can store. After a refusal as not the owner, the store
+     * reads the owner until its caller cancels the returned future or {@link #closeAsync()} starts.
+     *
+     * <p>Under {@code OnRead}, a store of a partition that this reader reads also moves its position: it runs as a
+     * {@link #seek} to the offset after {@code offset}, so the reader reads on after it and the close keeps it.
+     *
+     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} for an offset outside the range of u64,
+     *         or with the error of the store or of the seek
+     */
+    public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        return storeOffset(partitionId, offset, moved -> {});
+    }
+
+    /**
+     * {@link #storeOffset}, which runs {@code applied} on the reader thread with whether the store moved the partition,
+     * as {@link #seek} does.
+     */
+    CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset, Consumer<Boolean> applied) {
+        Objects.requireNonNull(offset, "offset");
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
+        this.<CompletableFuture<Void>>call(() -> {
+                    if (offset.signum() < 0 || offset.bitLength() > Long.SIZE) {
+                        applied.accept(false);
+                        throw invalid("Offset " + offset + " is outside the range of u64");
+                    }
+                    Partition partition = partitions.get(partitionId);
+                    if (onRead && partition != null) {
+                        CompletableFuture<Void> sought =
+                                seek(partitionId, PollingStrategy.offset(offset.add(BigInteger.ONE)), applied);
+                        result.whenComplete((ignored, error) -> {
+                            if (result.isCancelled()) {
+                                sought.cancel(false);
+                            }
+                        });
+                        return sought;
+                    }
+                    applied.accept(false);
+                    if (partition == null) {
+                        return transport.store(partitionId, offset, PartitionContext.EMPTY)
+                                .exceptionallyCompose(error -> releaseUnknown(transport, error));
+                    }
+                    Checkpoint delivered = partition.delivered;
+                    long generation = partition.generation;
+                    PartitionContext context = delivered == null
+                            ? PartitionContext.EMPTY
+                            : writeContext(partition, delivered.context());
+                    return owned(partition, offset, context, ReaderTransport::store, retries)
+                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .thenRun(() -> {
+                                if (delivered != null) {
+                                    run(() -> recordStore(partitionId, offset, generation));
+                                }
+                            });
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -1874,6 +1941,17 @@ public final class PartitionReader implements AutoCloseable {
                 && partition.generation == generation
                 && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
             partition.committed = checkpoint.offset();
+        }
+    }
+
+    /**
+     * Sets the commit record to an offset that {@link #storeOffset} stored under the history of a delivered message,
+     * also below the record, so a later commit above it goes out.
+     */
+    private void recordStore(long partitionId, BigInteger offset, long generation) {
+        Partition partition = partitions.get(partitionId);
+        if (partition != null && partition.generation == generation) {
+            partition.committed = offset;
         }
     }
 

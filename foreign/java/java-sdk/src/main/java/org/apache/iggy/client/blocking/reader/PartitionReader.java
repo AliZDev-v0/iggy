@@ -27,6 +27,7 @@ import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 
 import java.io.Closeable;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -95,6 +96,11 @@ public final class PartitionReader implements Closeable {
     /** See {@link org.apache.iggy.client.async.reader.PartitionReader#seek}. */
     public void seek(long partitionId, PollingStrategy start) {
         resolve(reader.seek(partitionId, start));
+    }
+
+    /** See {@link org.apache.iggy.client.async.reader.PartitionReader#storeOffset}. */
+    public void storeOffset(long partitionId, BigInteger offset) {
+        resolve(reader.storeOffset(partitionId, offset));
     }
 
     public List<Long> partitions() {

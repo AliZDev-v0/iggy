@@ -26,6 +26,7 @@ import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -33,6 +34,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
@@ -117,21 +119,22 @@ public final class IggyConsumer {
     public synchronized CompletableFuture<Void> seek(long partitionId, PollingStrategy start) {
         // A refused seek changes nothing, so the batches stay with an earlier seek of the partition.
         start.requirePartition(partitionId);
-        if (uncounted != null && uncounted.partitionId() == partitionId) {
-            uncounted = null;
-        }
-        long seek = ++seeks;
-        Parked earlier = parked.get(partitionId);
-        List<Held> kept = earlier == null ? new ArrayList<>() : earlier.batches();
-        parked.put(partitionId, new Parked(seek, kept));
-        for (Iterator<Held> batches = held.iterator(); batches.hasNext(); ) {
-            Held next = batches.next();
-            if (next.batch.partitionId() == partitionId) {
-                kept.add(next);
-                batches.remove();
-            }
-        }
+        long seek = park(partitionId);
         return reader.seek(partitionId, start, moved -> applied(partitionId, seek, moved));
+    }
+
+    /**
+     * See {@link PartitionReader#storeOffset}. Under {@code OnRead} a store of a partition of the reader moves it as
+     * {@link #seek} does, so the consumer holds the messages of the partition back until the store ends, drops them
+     * once it moved, and hands them over after a failed one.
+     */
+    public synchronized CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        Objects.requireNonNull(offset, "offset");
+        if (!reader.commitsOnRead()) {
+            return reader.storeOffset(partitionId, offset);
+        }
+        long seek = park(partitionId);
+        return reader.storeOffset(partitionId, offset, moved -> applied(partitionId, seek, moved));
     }
 
     /** The partitions of the reader. */
@@ -299,6 +302,25 @@ public final class IggyConsumer {
             held.addAll(kept.batches());
             resumeTake();
         }
+    }
+
+    /** Holds the messages of the partition back for a seek, and returns the number of that seek. */
+    private long park(long partitionId) {
+        if (uncounted != null && uncounted.partitionId() == partitionId) {
+            uncounted = null;
+        }
+        long seek = ++seeks;
+        Parked earlier = parked.get(partitionId);
+        List<Held> kept = earlier == null ? new ArrayList<>() : earlier.batches();
+        parked.put(partitionId, new Parked(seek, kept));
+        for (Iterator<Held> batches = held.iterator(); batches.hasNext(); ) {
+            Held next = batches.next();
+            if (next.batch.partitionId() == partitionId) {
+                kept.add(next);
+                batches.remove();
+            }
+        }
+        return seek;
     }
 
     private ReceivedMessage handOver(Held next) {
