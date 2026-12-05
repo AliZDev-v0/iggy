@@ -93,6 +93,11 @@ public final class PartitionReader implements Closeable {
         resolve(reader.mark(checkpoint));
     }
 
+    /** See {@link org.apache.iggy.client.async.reader.PartitionReader#storeOffset}. */
+    public void storeOffset(long partitionId, BigInteger offset) {
+        resolve(reader.storeOffset(partitionId, offset));
+    }
+
     /** See {@link org.apache.iggy.client.async.reader.PartitionReader#seek}. */
     public void seek(long partitionId, PollingStrategy start) {
         resolve(reader.seek(partitionId, start));

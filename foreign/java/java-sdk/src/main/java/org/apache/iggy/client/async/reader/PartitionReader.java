@@ -58,6 +58,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -169,7 +171,12 @@ public final class PartitionReader implements AutoCloseable {
     private final BooleanSupplier untilCloseBudget;
     // Ends with the close. Every close call waits for it, so the cancel of one call ends no other.
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
-    private final LastOffsets lastOffsets;
+    // The offset of the last message handed over and of the last store that succeeded, of each partition. Any thread
+    // reads them, so each is set before the future that reveals it completes.
+    private final ConcurrentMap<Long, BigInteger> consumedOffsets = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
+    // The transport of the offset writes, which records each store and delete that succeeds.
+    private final ReaderTransport offsetWrites;
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
@@ -221,7 +228,7 @@ public final class PartitionReader implements AutoCloseable {
             int slots,
             Duration retryInterval) {
         this.transport = transport;
-        this.lastOffsets = new LastOffsets(transport);
+        this.offsetWrites = new StoreRecordingTransport(transport, storedOffsets);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -263,7 +270,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
-        lastOffsets.consume(checkpoint);
+        consumedOffsets.put(checkpoint.partitionId(), checkpoint.offset());
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
@@ -328,6 +335,42 @@ public final class PartitionReader implements AutoCloseable {
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
+                })
+                .thenCompose(store -> store)
+                .whenComplete((ignored, error) -> complete(result, error));
+        return result;
+    }
+
+    /**
+     * Stores {@code offset} of {@code partitionId} on the server, which marks every message up to and including it as
+     * consumed. It is the raw counterpart of {@link #commit}: it needs no checkpoint and always sends, also an offset
+     * below the stored one. It writes under the context of the last read of the partition, and fails and retries as a
+     * commit does. A commit after it sends also at or below an earlier commit, and {@code Auto} stores its counted
+     * position again. Under {@code OnRead} it is a {@link #seek} to the offset after {@code offset}: the partition
+     * drops its queued batches and reads on after {@code offset}, which counts as the last consumed message, so the
+     * close keeps it.
+     *
+     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} for an offset below 0 or above 2^64 - 1,
+     *         and for a partition that this reader does not read, or with the error of the store
+     */
+    public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        if (!ReaderSupport.validOffset(offset)) {
+            return CompletableFuture.failedFuture(invalid("An offset is between 0 and 2^64 - 1, not " + offset));
+        }
+        if (onRead) {
+            return seek(partitionId, PollingStrategy.offset(offset.add(BigInteger.ONE)));
+        }
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
+        this.<CompletableFuture<Void>>call(() -> {
+                    Partition partition = partitions.get(partitionId);
+                    if (partition == null) {
+                        throw invalid("This reader does not read partition " + partitionId);
+                    }
+                    PartitionContext context = writeContext(partition, partition.context);
+                    return owned(partition, offset, context, ReaderTransport::store, retries)
+                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .thenRun(() -> run(() -> forgetStores(partition)));
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -402,19 +445,22 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * The offset of the last message that this reader handed over from {@code partitionId}, by {@link #next()} or an
-     * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it.
+     * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it, except
+     * under {@code OnRead}: a seek that stores the offset before its target makes it that offset, as the close keeps
+     * it, and a seek to offset 0 empties it.
      */
     public Optional<BigInteger> lastConsumedOffset(long partitionId) {
-        return lastOffsets.consumed(partitionId);
+        return Optional.ofNullable(consumedOffsets.get(partitionId));
     }
 
     /**
-     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a seek
-     * or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of each
-     * batch handed over, which its read stored. A store by another member or session does not change it.
+     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, a {@link #storeOffset},
+     * an automatic store, a seek or the close, or empty before the first. A delete empties it. Under {@code OnRead} it
+     * is also the end of each batch handed over, which its read stored. A store by another member or session does not
+     * change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
-        return lastOffsets.stored(partitionId);
+        return Optional.ofNullable(storedOffsets.get(partitionId));
     }
 
     /**
@@ -715,6 +761,7 @@ public final class PartitionReader implements AutoCloseable {
                                 partition.seeks.pollFirst();
                                 if (error == null) {
                                     move(partition, found);
+                                    recordSeek(partition.id, found);
                                 }
                                 endSeek(partition, seek, error);
                             }
@@ -1723,7 +1770,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable unconsume = lastOffsets.handOver(entry.batch, waiting.delivers, onRead);
+            Runnable unconsume = recordHandOver(entry.batch, waiting.delivers, onRead);
             if (!waiter.complete(entry.batch)) {
                 unconsume.run();
                 queue.addFirst(entry);
@@ -1737,6 +1784,30 @@ public final class PartitionReader implements AutoCloseable {
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
             pump();
         }
+    }
+
+    /**
+     * Records a batch before its future completes: as consumed when the caller delivers it, and as stored under
+     * {@code OnRead}, whose read stored it. The returned undo drops the consumed record again for a future that was
+     * cancelled meanwhile, as the reader keeps that batch. The stored record stays, since the server holds it.
+     */
+    private Runnable recordHandOver(PolledMessages batch, boolean delivers, boolean onRead) {
+        long partitionId = batch.partitionId();
+        BigInteger last = batch.checkpoint().orElseThrow().offset();
+        if (onRead) {
+            storedOffsets.put(partitionId, last);
+        }
+        if (!delivers) {
+            return () -> {};
+        }
+        BigInteger before = consumedOffsets.put(partitionId, last);
+        return () -> {
+            if (before == null) {
+                consumedOffsets.remove(partitionId, last);
+            } else {
+                consumedOffsets.replace(partitionId, last, before);
+            }
+        };
     }
 
     /**
@@ -1902,7 +1973,7 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-                lastOffsets.writes(), partition.id, offset, context, write, () -> installedOwner(partition, retries));
+                offsetWrites, partition.id, offset, context, write, () -> installedOwner(partition, retries));
     }
 
     /**
@@ -1939,6 +2010,29 @@ public final class PartitionReader implements AutoCloseable {
                 && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
             partition.committed = checkpoint.offset();
             settle(left, partition);
+        }
+    }
+
+    /** A raw store can move the server offset below a commit or automatic store before it, so the next ones send. */
+    private static void forgetStores(Partition partition) {
+        partition.committed = null;
+        partition.stored = null;
+    }
+
+    /**
+     * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
+     * offset before it, which the close keeps as the last consumed message. At offset 0 the server holds no offset
+     * any more, and nothing of the new position is consumed.
+     */
+    private void recordSeek(long partitionId, PollingStrategy target) {
+        if (target.kind() != PollingKind.Offset) {
+            return;
+        }
+        if (target.value().signum() > 0) {
+            consumedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+        } else {
+            consumedOffsets.remove(partitionId);
+            storedOffsets.remove(partitionId);
         }
     }
 
