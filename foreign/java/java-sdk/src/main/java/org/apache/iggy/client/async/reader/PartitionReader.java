@@ -349,15 +349,12 @@ public final class PartitionReader implements AutoCloseable {
      *         and for a partition that this reader does not read, or with the error of the store
      */
     public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
-        if (!ReaderSupport.validOffset(offset)) {
-            return CompletableFuture.failedFuture(invalid("An offset is between 0 and 2^64 - 1, not " + offset));
-        }
         if (onRead) {
             return seek(partitionId, PollingStrategy.offset(offset.add(BigInteger.ONE)));
         }
         CompletableFuture<Void> result = new CompletableFuture<>();
         BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
-        this.<CompletableFuture<Void>>call(() -> {
+        call(() -> {
                     Partition partition = partitions.get(partitionId);
                     if (partition == null) {
                         throw invalid("This reader does not read partition " + partitionId);
