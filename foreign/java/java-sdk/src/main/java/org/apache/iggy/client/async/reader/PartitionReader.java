@@ -162,6 +162,7 @@ public final class PartitionReader implements AutoCloseable {
     private final BooleanSupplier untilCloseBudget;
     // Ends with the close. Every close call waits for it, so the cancel of one call ends no other.
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
+    private final LastOffsets lastOffsets;
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
@@ -211,6 +212,7 @@ public final class PartitionReader implements AutoCloseable {
             int slots,
             Duration retryInterval) {
         this.transport = transport;
+        this.lastOffsets = new LastOffsets(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -252,6 +254,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
+        lastOffsets.consume(checkpoint);
         return call(() -> {
             Partition partition = partitions.get(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
@@ -385,6 +388,23 @@ public final class PartitionReader implements AutoCloseable {
      */
     public List<Long> partitions() {
         return partitionIds;
+    }
+
+    /**
+     * The offset of the last message that this reader handed over from {@code partitionId}, by {@link #next()} or an
+     * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it.
+     */
+    public Optional<BigInteger> lastConsumedOffset(long partitionId) {
+        return lastOffsets.consumed(partitionId);
+    }
+
+    /**
+     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a seek
+     * or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of each
+     * batch handed over, which its read stored. A store by another member or session does not change it.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return lastOffsets.stored(partitionId);
     }
 
     /**
@@ -1686,7 +1706,9 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
+            Runnable unconsume = lastOffsets.handOver(entry.batch, waiting.delivers, onRead);
             if (!waiter.complete(entry.batch)) {
+                unconsume.run();
                 queue.addFirst(entry);
                 continue;
             }
@@ -1838,7 +1860,7 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-                transport, partition.id, offset, context, write, () -> installedOwner(partition, retries));
+                lastOffsets.writes(), partition.id, offset, context, write, () -> installedOwner(partition, retries));
     }
 
     /**
