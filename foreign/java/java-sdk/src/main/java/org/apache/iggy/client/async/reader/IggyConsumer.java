@@ -113,6 +113,17 @@ public final class IggyConsumer {
     }
 
     /**
+     * See {@link PartitionReader#storeOffset}. Under {@code OnRead} it is a {@link #seek} to the offset after
+     * {@code offset}, so the consumer holds the messages of the partition back until the store ends, and drops them
+     * once it succeeds.
+     */
+    public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        return reader.commitsOnRead() && ReaderSupport.validOffset(offset)
+                ? seek(partitionId, PollingStrategy.offset(offset.add(BigInteger.ONE)))
+                : reader.storeOffset(partitionId, offset);
+    }
+
+    /**
      * See {@link PartitionReader#seek}. The consumer holds the messages of the partition back until the seek ends. A
      * seek that moves drops them, and a failed one hands them over.
      */
