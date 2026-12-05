@@ -59,8 +59,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -164,12 +162,9 @@ public final class PartitionReader implements AutoCloseable {
     private final BooleanSupplier untilCloseBudget;
     // Ends with the close. Every close call waits for it, so the cancel of one call ends no other.
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
-    // The offset of the last message handed over and of the last store that succeeded, of each partition. Any thread
-    // reads them, so each is set before the future that reveals it completes.
-    private final ConcurrentMap<Long, BigInteger> consumedOffsets = new ConcurrentHashMap<>();
-    private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
-    // The transport of the offset writes, which records each store and delete that succeeds.
-    private final ReaderTransport offsetWrites;
+    // The transport of the offset writes. It records each store and delete that succeeds, and the last message handed
+    // over, of each partition.
+    private final StoreRecordingTransport offsetWrites;
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
@@ -219,7 +214,7 @@ public final class PartitionReader implements AutoCloseable {
             int slots,
             Duration retryInterval) {
         this.transport = transport;
-        this.offsetWrites = new StoreRecordingTransport(transport, storedOffsets);
+        this.offsetWrites = new StoreRecordingTransport(transport);
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -261,7 +256,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
-        consumedOffsets.put(checkpoint.partitionId(), checkpoint.offset());
+        offsetWrites.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
         return call(() -> {
             Partition partition = partitions.get(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
@@ -440,7 +435,7 @@ public final class PartitionReader implements AutoCloseable {
      * it, and a seek to offset 0 empties it.
      */
     public Optional<BigInteger> lastConsumedOffset(long partitionId) {
-        return Optional.ofNullable(consumedOffsets.get(partitionId));
+        return offsetWrites.getConsumedOffset(partitionId);
     }
 
     /**
@@ -450,7 +445,7 @@ public final class PartitionReader implements AutoCloseable {
      * change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
-        return Optional.ofNullable(storedOffsets.get(partitionId));
+        return offsetWrites.getStoredOffset(partitionId);
     }
 
     /**
@@ -1778,19 +1773,12 @@ public final class PartitionReader implements AutoCloseable {
         long partitionId = batch.partitionId();
         BigInteger last = batch.checkpoint().orElseThrow().offset();
         if (onRead) {
-            storedOffsets.put(partitionId, last);
+            offsetWrites.recordStored(partitionId, last);
         }
         if (!delivers) {
             return () -> {};
         }
-        BigInteger before = consumedOffsets.put(partitionId, last);
-        return () -> {
-            if (before == null) {
-                consumedOffsets.remove(partitionId, last);
-            } else {
-                consumedOffsets.replace(partitionId, last, before);
-            }
-        };
+        return offsetWrites.recordConsumed(partitionId, last);
     }
 
     /**
@@ -1986,10 +1974,10 @@ public final class PartitionReader implements AutoCloseable {
             return;
         }
         if (target.value().signum() > 0) {
-            consumedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+            offsetWrites.recordConsumed(partitionId, target.value().subtract(BigInteger.ONE));
         } else {
-            consumedOffsets.remove(partitionId);
-            storedOffsets.remove(partitionId);
+            offsetWrites.forgetConsumed(partitionId);
+            offsetWrites.forgetStored(partitionId);
         }
     }
 
