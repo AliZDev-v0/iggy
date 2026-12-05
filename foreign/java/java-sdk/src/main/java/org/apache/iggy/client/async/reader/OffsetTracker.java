@@ -21,9 +21,11 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PolledMessages;
+import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
 
@@ -40,13 +42,16 @@ import java.util.concurrent.ConcurrentMap;
  * succeeds, before the future of the write completes. It also holds the offset of the last message that the reader
  * handed over from each partition. Any thread reads both, so each is set before the future that reveals it completes.
  */
-final class StoreRecordingTransport implements ReaderTransport {
+final class OffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, BigInteger> consumedOffsets = new ConcurrentHashMap<>();
 
-    StoreRecordingTransport(ReaderTransport transport) {
+    private final CommitPolicy commitPolicy;
+
+    OffsetTracker(ReaderTransport transport, CommitPolicy commitPolicy) {
         this.transport = transport;
+        this.commitPolicy = commitPolicy;
     }
 
     /** The offset of the last store of {@code partitionId} that succeeded, or empty before one or after a delete. */
@@ -54,14 +59,35 @@ final class StoreRecordingTransport implements ReaderTransport {
         return Optional.ofNullable(storedOffsets.get(partitionId));
     }
 
-    /** Records {@code offset} as stored by a request that bypasses {@link #store}, such as a read under OnRead. */
-    void recordStored(long partitionId, BigInteger offset) {
-        storedOffsets.put(partitionId, offset);
+    /**
+     * Records a batch before its future completes: as consumed when the caller delivers it, and as stored under
+     * {@code OnRead}, whose read stored it. The returned undo drops the consumed record again for a future that was
+     * cancelled meanwhile, as the reader keeps that batch. The stored record stays, since the server holds it.
+     */
+    Runnable recordHandOver(PolledMessages batch, boolean delivers) {
+        long partitionId = batch.partitionId();
+        BigInteger last = batch.checkpoint().orElseThrow().offset();
+        if (commitPolicy instanceof CommitPolicy.OnRead) {
+            storedOffsets.put(partitionId, last);
+        }
+        return delivers ? recordConsumed(partitionId, last) : () -> {};
     }
 
-    /** Forgets the stored offset of {@code partitionId}, which the server no longer holds. */
-    void forgetStored(long partitionId) {
-        storedOffsets.remove(partitionId);
+    /**
+     * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
+     * offset before it, which the close keeps as the last consumed message. At offset 0 the server holds no offset
+     * any more, and nothing of the new position is consumed.
+     */
+    void recordSeek(long partitionId, PollingStrategy target) {
+        if (target.kind() != PollingKind.Offset) {
+            return;
+        }
+        if (target.value().signum() > 0) {
+            consumedOffsets.put(partitionId, target.value().subtract(BigInteger.ONE));
+        } else {
+            consumedOffsets.remove(partitionId);
+            storedOffsets.remove(partitionId);
+        }
     }
 
     /** The offset of the last message handed over from {@code partitionId}, or empty before the first. */
@@ -82,11 +108,6 @@ final class StoreRecordingTransport implements ReaderTransport {
                 consumedOffsets.replace(partitionId, offset, before);
             }
         };
-    }
-
-    /** Forgets the last consumed offset of {@code partitionId}. */
-    void forgetConsumed(long partitionId) {
-        consumedOffsets.remove(partitionId);
     }
 
     @Override
