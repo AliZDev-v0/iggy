@@ -336,38 +336,38 @@ public final class PartitionReader implements AutoCloseable {
         return result;
     }
 
-  /**
-   * Stores {@code offset} of {@code partitionId} on the server, which marks every message up to and including it as
-   * consumed. It is the raw counterpart of {@link #commit}: it needs no checkpoint and always sends, also an offset
-   * below the stored one. It writes under the context of the last read of the partition, and fails and retries as a
-   * commit does. A commit after it sends also at or below an earlier commit, and {@code Auto} stores its counted
-   * position again. Under {@code OnRead} it is a {@link #seek} to the offset after {@code offset}: the partition
-   * drops its queued batches and reads on after {@code offset}, which counts as the last consumed message, so the
-   * close keeps it.
-   *
-   * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} for an offset below 0 or above 2^64 - 1,
-   *         and for a partition that this reader does not read, or with the error of the store
-   */
-  public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
-    CompletableFuture<Void> result = new CompletableFuture<>();
-    BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
-    call(() -> {
-      Partition partition = partitions.get(partitionId);
-      if (partition == null) {
-        throw invalid("This reader does not read partition " + partitionId);
-      }
-      PartitionContext context = writeContext(partition, partition.context);
-      return owned(partition, offset, context, ReaderTransport::store, retries)
-          .exceptionallyCompose(error -> releaseUnknown(transport, error))
-          .thenRun(() -> run(() -> {
-            partition.committed = null;
-            partition.stored = null;
-          }));
-    })
-        .thenCompose(store -> store)
-        .whenComplete((ignored, error) -> complete(result, error));
-    return result;
-  }
+    /**
+     * Stores {@code offset} of {@code partitionId} on the server, which marks every message up to and including it as
+     * consumed. It is the raw counterpart of {@link #commit}: it needs no checkpoint and always sends, also an offset
+     * below the stored one. It writes under the context of the last read of the partition, and fails and retries as a
+     * commit does. A commit after it sends also at or below an earlier commit, and {@code Auto} stores its counted
+     * position again. Under {@code OnRead} it is a {@link #seek} to the offset after {@code offset}: the partition
+     * drops its queued batches and reads on after {@code offset}, which counts as the last consumed message, so the
+     * close keeps it.
+     *
+     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} for an offset below 0 or above 2^64 - 1,
+     *         and for a partition that this reader does not read, or with the error of the store
+     */
+    public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        BooleanSupplier retries = () -> !result.isCancelled() && untilClose.getAsBoolean();
+        call(() -> {
+                    Partition partition = partitions.get(partitionId);
+                    if (partition == null) {
+                        throw invalid("This reader does not read partition " + partitionId);
+                    }
+                    PartitionContext context = writeContext(partition, partition.context);
+                    return owned(partition, offset, context, ReaderTransport::store, retries)
+                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .thenRun(() -> run(() -> {
+                                partition.committed = null;
+                                partition.stored = null;
+                            }));
+                })
+                .thenCompose(store -> store)
+                .whenComplete((ignored, error) -> complete(result, error));
+        return result;
+    }
 
     /**
      * Sets the next read position of {@code partitionId} and starts a new generation of it. It drops the queued

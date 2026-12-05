@@ -31,4 +31,7 @@ under the License.
 
     <!-- Allow inner types before methods in test code (e.g., test data classes) -->
     <suppress checks="InnerTypeLast" files=".*[\\/]src[\\/]test[\\/].*"/>
+
+    <!-- The partition reader keeps its event loop state in one class -->
+    <suppress checks="FileLength" files=".*[\\/]client[\\/]async[\\/]reader[\\/]PartitionReader\.java"/>
 </suppressions>
