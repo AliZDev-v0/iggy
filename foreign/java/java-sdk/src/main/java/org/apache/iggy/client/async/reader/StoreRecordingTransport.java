@@ -32,29 +32,71 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
  * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
- * succeeds, before the future of the write completes.
+ * succeeds, before the future of the write completes. It also holds the offset of the last message that the reader
+ * handed over from each partition. Any thread reads both, so each is set before the future that reveals it completes.
  */
 final class StoreRecordingTransport implements ReaderTransport {
     private final ReaderTransport transport;
-    private final ConcurrentMap<Long, BigInteger> stored;
+    private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, BigInteger> consumedOffsets = new ConcurrentHashMap<>();
 
-    StoreRecordingTransport(ReaderTransport transport, ConcurrentMap<Long, BigInteger> stored) {
+    StoreRecordingTransport(ReaderTransport transport) {
         this.transport = transport;
-        this.stored = stored;
+    }
+
+    /** The offset of the last store of {@code partitionId} that succeeded, or empty before one or after a delete. */
+    Optional<BigInteger> getStoredOffset(long partitionId) {
+        return Optional.ofNullable(storedOffsets.get(partitionId));
+    }
+
+    /** Records {@code offset} as stored by a request that bypasses {@link #store}, such as a read under OnRead. */
+    void recordStored(long partitionId, BigInteger offset) {
+        storedOffsets.put(partitionId, offset);
+    }
+
+    /** Forgets the stored offset of {@code partitionId}, which the server no longer holds. */
+    void forgetStored(long partitionId) {
+        storedOffsets.remove(partitionId);
+    }
+
+    /** The offset of the last message handed over from {@code partitionId}, or empty before the first. */
+    Optional<BigInteger> getConsumedOffset(long partitionId) {
+        return Optional.ofNullable(consumedOffsets.get(partitionId));
+    }
+
+    /**
+     * Records {@code offset} as the last consumed of {@code partitionId}. The returned undo puts the record before it
+     * back, unless a later record replaced this one meanwhile.
+     */
+    Runnable recordConsumed(long partitionId, BigInteger offset) {
+        BigInteger before = consumedOffsets.put(partitionId, offset);
+        return () -> {
+            if (before == null) {
+                consumedOffsets.remove(partitionId, offset);
+            } else {
+                consumedOffsets.replace(partitionId, offset, before);
+            }
+        };
+    }
+
+    /** Forgets the last consumed offset of {@code partitionId}. */
+    void forgetConsumed(long partitionId) {
+        consumedOffsets.remove(partitionId);
     }
 
     @Override
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
-        return transport.store(partition, offset, context).thenRun(() -> stored.put(partition, offset));
+        return transport.store(partition, offset, context).thenRun(() -> storedOffsets.put(partition, offset));
     }
 
     @Override
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
-        return transport.delete(partition, context).thenRun(() -> stored.remove(partition));
+        return transport.delete(partition, context).thenRun(() -> storedOffsets.remove(partition));
     }
 
     @Override
