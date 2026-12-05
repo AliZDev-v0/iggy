@@ -152,7 +152,6 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
-    private final ReaderTransport transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
     private final PollOptions options;
@@ -171,7 +170,7 @@ public final class PartitionReader implements AutoCloseable {
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
     // The transport of the offset writes. It records each store and delete that succeeds, and the last message handed
     // over, of each partition.
-    private final OffsetTracker offsetWrites;
+    private final ReaderTransportWithOffsetTracker transportWithOffsetTracker;
 
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
@@ -222,8 +221,7 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.transport = transport;
-        this.offsetWrites = new OffsetTracker(transport, options.commit());
+        this.transportWithOffsetTracker = new ReaderTransportWithOffsetTracker(transport, options.commit());
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -265,7 +263,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
-        offsetWrites.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
+        transportWithOffsetTracker.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
@@ -328,7 +326,7 @@ public final class PartitionReader implements AutoCloseable {
                     long generation = partition.generation;
                     PartitionContext context = storeContext(partition, checkpoint);
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .exceptionallyCompose(error -> releaseUnknown(transportWithOffsetTracker, error))
                             .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
                 })
                 .thenCompose(store -> store)
@@ -358,7 +356,7 @@ public final class PartitionReader implements AutoCloseable {
                     }
                     PartitionContext context = writeContext(partition, partition.context);
                     return owned(partition, offset, context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .exceptionallyCompose(error -> releaseUnknown(transportWithOffsetTracker, error))
                             .thenRun(() -> run(() -> {
                                 partition.committed = null;
                                 partition.stored = null;
@@ -442,7 +440,7 @@ public final class PartitionReader implements AutoCloseable {
      * it, and a seek to offset 0 empties it.
      */
     public Optional<BigInteger> lastConsumedOffset(long partitionId) {
-        return offsetWrites.getConsumedOffset(partitionId);
+        return transportWithOffsetTracker.getConsumedOffset(partitionId);
     }
 
     /**
@@ -452,7 +450,7 @@ public final class PartitionReader implements AutoCloseable {
      * change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
-        return offsetWrites.getStoredOffset(partitionId);
+        return transportWithOffsetTracker.getStoredOffset(partitionId);
     }
 
     /**
@@ -507,14 +505,14 @@ public final class PartitionReader implements AutoCloseable {
                 .ifPresent(period -> interval = loop.scheduleWithFixedDelay(
                         this::flush, period.toNanos(), period.toNanos(), TimeUnit.NANOSECONDS));
         run(() -> {
-            if (!transport.group()) {
+            if (!transportWithOffsetTracker.group()) {
                 standalonePartitions.forEach(this::addPartition);
                 publishPartitions();
                 started.complete(this);
                 pump();
                 return;
             }
-            ReaderSupport.joinGroup(transport)
+            ReaderSupport.joinGroup(transportWithOffsetTracker)
                     .whenCompleteAsync(
                             (ignored, error) -> {
                                 if (error != null) {
@@ -598,15 +596,15 @@ public final class PartitionReader implements AutoCloseable {
         // The server can store until it answers the cancel of a committing read, so the stores wait for that reply. A
         // read whose outcome stays unknown would block its partition with no reader left to recover it.
         CompletableFuture<Void> stores = onRead
-                ? transport
+                ? transportWithOffsetTracker
                         .cancelledReadsSettled()
-                        .thenComposeAsync(ignored -> transport.abandonLost(), loop)
+                        .thenComposeAsync(ignored -> transportWithOffsetTracker.abandonLost(), loop)
                         .thenComposeAsync(ignored -> seeksSettled(), loop)
                         .thenComposeAsync(ignored -> seekThenRewind(reading), loop)
                 : flushThen();
         stores.handle((ignored, error) -> error)
                 .thenCompose(storeError ->
-                        leaveGroup(transport).thenApply(leaveError -> storeError == null ? leaveError : storeError))
+                        leaveGroup(transportWithOffsetTracker).thenApply(leaveError -> storeError == null ? leaveError : storeError))
                 .whenComplete((error, ignored) -> {
                     loop.shutdown();
                     complete(closeEnded, error);
@@ -721,7 +719,7 @@ public final class PartitionReader implements AutoCloseable {
                 continue;
             }
             chain = chain.thenCompose(ignored -> move.get()
-                    .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                    .exceptionallyCompose(error -> releaseUnknown(transportWithOffsetTracker, error))
                     .exceptionally(error -> {
                         failures.add(unwrap(error));
                         return null;
@@ -740,7 +738,7 @@ public final class PartitionReader implements AutoCloseable {
         CompletableFuture<Void> ended = ReaderSupport.startSeek(seek.sought(), seek.position())
                 .thenComposeAsync(
                         position -> position.kind() == PollingKind.Timestamp
-                                ? checkPoll(transport, options, partition.id, position, Duration.ZERO)
+                                ? checkPoll(transportWithOffsetTracker, options, partition.id, position, Duration.ZERO)
                                         .thenApply(polled -> probed(position, polled))
                                 : CompletableFuture.completedFuture(position),
                         loop)
@@ -753,7 +751,7 @@ public final class PartitionReader implements AutoCloseable {
                                 partition.seeks.pollFirst();
                                 if (error == null) {
                                     move(partition, found);
-                                    offsetWrites.recordSeek(partition.id, found);
+                                    transportWithOffsetTracker.recordSeek(partition.id, found);
                                 }
                                 endSeek(partition, seek, error);
                             }
@@ -780,7 +778,7 @@ public final class PartitionReader implements AutoCloseable {
                 && (deletes || partition.startUnresolved || expected(partition) == null || noClosePoint(partition));
         PartitionContext context = writeContext(partition, target.context().orElse(partition.context));
         return (looksUp
-                        ? transport.storedOffset(partition.id)
+                        ? transportWithOffsetTracker.storedOffset(partition.id)
                         : CompletableFuture.completedFuture(Optional.<ConsumerOffsetInfo>empty()))
                 .thenCompose(before -> seek.sought().isCancelled()
                         ? ReaderSupport.<Void>cancelledSeek()
@@ -798,7 +796,7 @@ public final class PartitionReader implements AutoCloseable {
      */
     private CompletableFuture<Void> abandonUnknown(
             Partition partition, Optional<ConsumerOffsetInfo> before, Throwable error) {
-        return ReaderSupport.<Void>releaseUnknown(transport, error)
+        return ReaderSupport.<Void>releaseUnknown(transportWithOffsetTracker, error)
                 .whenCompleteAsync(
                         (ignored, failure) -> {
                             if (unknownOutcome(error)) {
@@ -902,7 +900,7 @@ public final class PartitionReader implements AutoCloseable {
             return;
         }
         long now = System.nanoTime();
-        if (transport.group() && !refreshing && due(now, refreshAt)) {
+        if (transportWithOffsetTracker.group() && !refreshing && due(now, refreshAt)) {
             refreshAssignment();
         }
         if (regroup && !grouping && !partitions.isEmpty() && due(now, regroupAt)) {
@@ -1039,7 +1037,7 @@ public final class PartitionReader implements AutoCloseable {
         try {
             read = commit
                     ? prepareRead(targets, generations, count)
-                    : transport.read(
+                    : transportWithOffsetTracker.read(
                             targets,
                             count,
                             false,
@@ -1102,7 +1100,7 @@ public final class PartitionReader implements AutoCloseable {
      * as a read of the partition does.
      */
     private CompletableFuture<Void> resolveStart(Partition partition, long generation) {
-        return transport
+        return transportWithOffsetTracker
                 .storedOffset(partition.id)
                 .handleAsync(
                         (stored, error) -> {
@@ -1145,7 +1143,7 @@ public final class PartitionReader implements AutoCloseable {
         partition.parked = false;
         long generation = partition.generation;
         CompletableFuture<PolledMessages> polled =
-                checkPoll(transport, options, partition.id, partition.position, options.maxWait());
+                checkPoll(transportWithOffsetTracker, options, partition.id, partition.position, options.maxWait());
         reads.add(polled);
         aloneReads.add(polled);
         aloneCursor = partition.id;
@@ -1181,7 +1179,7 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private CompletableFuture<Void> probeStart(long id, long generation, PollingStrategy strategy) {
-        return probe(transport, options, id, strategy)
+        return probe(transportWithOffsetTracker, options, id, strategy)
                 .thenAcceptAsync(sections -> acceptProbe(id, generation, sections), loop);
     }
 
@@ -1219,7 +1217,7 @@ public final class PartitionReader implements AutoCloseable {
             return CompletableFuture.completedFuture(List.of());
         }
         CompletableFuture<List<FetchedMessages>> sent =
-                transport.read(prepared, count, true, options.deferredOptions());
+                transportWithOffsetTracker.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
         sent.whenCompleteAsync(
@@ -1246,7 +1244,7 @@ public final class PartitionReader implements AutoCloseable {
         }
         Map<Long, CompletableFuture<Void>> abandons = new HashMap<>();
         ids.forEach(id -> Optional.ofNullable(lost.get(id))
-                .map(operation -> abandons.computeIfAbsent(operation, transport::abandon))
+                .map(operation -> abandons.computeIfAbsent(operation, transportWithOffsetTracker::abandon))
                 .orElse(CompletableFuture.completedFuture(null))
                 .whenCompleteAsync((ignored, abandonError) -> released(id), loop));
     }
@@ -1624,7 +1622,7 @@ public final class PartitionReader implements AutoCloseable {
         regroup = false;
         CompletableFuture<List<List<Long>>> lookup;
         try {
-            lookup = transport.groups(List.copyOf(partitions.keySet()));
+            lookup = transportWithOffsetTracker.groups(List.copyOf(partitions.keySet()));
         } catch (RuntimeException refused) {
             // A throw before the send fails as a failed lookup does, so grouping cannot stay set.
             lookup = CompletableFuture.failedFuture(refused);
@@ -1654,7 +1652,7 @@ public final class PartitionReader implements AutoCloseable {
 
     private void refreshAssignment() {
         refreshing = true;
-        ReaderSupport.assignment(transport, () -> closed != null, this::loseMembership, loop)
+        ReaderSupport.assignment(transportWithOffsetTracker, () -> closed != null, this::loseMembership, loop)
                 .whenCompleteAsync(
                         (assignment, error) -> {
                             refreshing = false;
@@ -1762,7 +1760,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable unconsume = offsetWrites.recordHandOver(entry.batch, waiting.delivers);
+            Runnable unconsume = transportWithOffsetTracker.recordHandOver(entry.batch, waiting.delivers);
             if (!waiter.complete(entry.batch)) {
                 unconsume.run();
                 queue.addFirst(entry);
@@ -1891,7 +1889,7 @@ public final class PartitionReader implements AutoCloseable {
                     .orElse(0L);
             chain = chain.thenCompose(ignored -> owned(
                             store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
-                    .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                    .exceptionallyCompose(error -> releaseUnknown(transportWithOffsetTracker, error))
                     .handleAsync(
                             (stored, error) -> {
                                 if (error != null) {
@@ -1917,7 +1915,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /** The context of an offset write of {@code partition} from {@code source}, as {@link PartitionOwners#write}. */
     private PartitionContext writeContext(Partition partition, PartitionContext source) {
-        return partition.owners.write(source, partition.context, transport.metadataWatermark());
+        return partition.owners.write(source, partition.context, transportWithOffsetTracker.metadataWatermark());
     }
 
     private PartitionContext storeContext(Partition partition, Checkpoint checkpoint) {
@@ -1941,7 +1939,7 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-                offsetWrites, partition.id, offset, context, write, () -> installedOwner(partition, retries));
+            transportWithOffsetTracker, partition.id, offset, context, write, () -> installedOwner(partition, retries));
     }
 
     /**
@@ -1964,7 +1962,7 @@ public final class PartitionReader implements AutoCloseable {
                             },
                             loop)
                     .thenCompose(stayed -> stayed
-                            ? installedContext(transport, options, partition.id, loop, retryIntervalNanos, retries)
+                            ? installedContext(transportWithOffsetTracker, options, partition.id, loop, retryIntervalNanos, retries)
                             : CompletableFuture.completedFuture(Optional.empty()));
         } catch (RejectedExecutionException stopped) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -1997,7 +1995,7 @@ public final class PartitionReader implements AutoCloseable {
                 earliest = Math.min(earliest, partition.retryAt - now);
             }
         }
-        if (transport.group() && !refreshing) {
+        if (transportWithOffsetTracker.group() && !refreshing) {
             earliest = Math.min(earliest, due(now, refreshAt) ? 0 : refreshAt - now);
         }
         if (regroup && !grouping) {

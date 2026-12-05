@@ -42,14 +42,14 @@ import java.util.concurrent.ConcurrentMap;
  * succeeds, before the future of the write completes. It also holds the offset of the last message that the reader
  * handed over from each partition. Any thread reads both, so each is set before the future that reveals it completes.
  */
-final class OffsetTracker implements ReaderTransport {
+final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, BigInteger> consumedOffsets = new ConcurrentHashMap<>();
 
     private final CommitPolicy commitPolicy;
 
-    OffsetTracker(ReaderTransport transport, CommitPolicy commitPolicy) {
+    ReaderTransportWithOffsetTracker(ReaderTransport transport, CommitPolicy commitPolicy) {
         this.transport = transport;
         this.commitPolicy = commitPolicy;
     }
