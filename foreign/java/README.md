@@ -596,6 +596,8 @@ The server can refuse a read because another member owns the partition (`CONSUME
 The partition keeps its position and what the close needs, and asks for its assignment. From then on, it names owner generation 0 instead of each owner that it saw up to that refusal. After the n-th such refusal in a row, it reads again after the retry interval times 2^(n-1), at most 32 times the retry interval. Only a leave that the assignment shows drops that state. The sixth such refusal in a row is reported once without a stop, and the count starts again.
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
 
+`lastConsumedOffset(partitionId)` is the offset of the last message the reader handed over from a partition. `lastStoredOffset(partitionId)` is the offset the reader last stored for it, by a commit, an automatic store, a seek or the close, and under `OnRead` the end of each batch handed over. Both are empty before the first, and a delete of the stored offset empties the stored one. A store by another member or session does not change them. `IggyConsumer` and the blocking reader have the same methods, and `partitions()` lists the partitions to ask for.
+
 The blocking client builds a blocking reader with `org.apache.iggy.client.blocking.reader.PartitionReader.build(client.reader(...))`, whose `next(Duration)` returns empty at its timeout and keeps the batch for the next call.
 
 ### Consumer
