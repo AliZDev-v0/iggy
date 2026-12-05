@@ -507,11 +507,6 @@ final class ReaderSupport {
         }
     }
 
-    /** Whether {@code offset} is an offset of the server, which is an unsigned 64-bit number. */
-    static boolean validOffset(BigInteger offset) {
-        return offset.signum() >= 0 && offset.bitLength() <= Long.SIZE;
-    }
-
     static IggyValidationException invalid(String reason) {
         return new IggyValidationException(
                 IggyErrorCode.INVALID_COMMAND,
