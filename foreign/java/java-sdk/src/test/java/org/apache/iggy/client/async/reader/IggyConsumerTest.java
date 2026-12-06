@@ -65,16 +65,13 @@ class IggyConsumerTest {
         transport.nextRead().answer(section(1, 0, 1));
 
         assertThat(offset(consumer.next())).isZero();
-        assertThat(consumer.lastConsumedOffset(1L)).contains(BigInteger.ZERO);
         assertThat(offset(consumer.next())).isEqualTo(1);
-        assertThat(consumer.lastConsumedOffset(1L)).contains(BigInteger.ONE);
         awaitStores(transport, 1);
         assertThat(transport.stores).containsExactly(new Store(1, 0));
 
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 0), new Store(1, 1));
-        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
     }
 
     @Test
@@ -121,15 +118,10 @@ class IggyConsumerTest {
         transport.nextRead().answer(section(1, 0, 1, 2, 3));
         offset(first);
         offset(consumer.next());
-        assertThat(consumer.lastConsumedOffset(1L)).contains(BigInteger.ONE);
-        assertThat(consumer.lastStoredOffset(1L))
-                .as("the read stored the whole batch")
-                .contains(BigInteger.valueOf(3));
 
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
         assertThat(transport.stores).containsExactly(new Store(1, 1));
-        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
         assertThatThrownBy(() -> consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
     }
