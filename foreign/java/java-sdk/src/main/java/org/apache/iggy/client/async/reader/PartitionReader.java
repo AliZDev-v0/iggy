@@ -1760,9 +1760,8 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Runnable unconsume = transportWithOffsetTracker.recordHandOver(entry.batch, waiting.delivers);
+
             if (!waiter.complete(entry.batch)) {
-                unconsume.run();
                 queue.addFirst(entry);
                 continue;
             }
@@ -1794,11 +1793,12 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     private void delivered(Partition partition, PolledMessages batch) {
-        Checkpoint last = batch.checkpoint().orElseThrow();
+      Checkpoint last = batch.checkpoint().orElseThrow();
         if (partition.firstDelivered == null) {
             partition.firstDelivered = batch.messages().get(0).header().offset();
         }
         partition.delivered = last;
+        transportWithOffsetTracker.recordConsumed(last.partitionId(), last.offset());
         CommitAfter after = autoCommit.map(AutoCommit::after).orElse(CommitAfter.MARKED);
         if (after == CommitAfter.DELIVERY) {
             count(partition, last, batch.messages().size(), true);

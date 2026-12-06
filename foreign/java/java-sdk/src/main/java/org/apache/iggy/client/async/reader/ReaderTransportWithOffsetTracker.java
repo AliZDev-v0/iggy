@@ -60,20 +60,6 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     /**
-     * Records a batch before its future completes: as consumed when the caller delivers it, and as stored under
-     * {@code OnRead}, whose read stored it. The returned undo drops the consumed record again for a future that was
-     * cancelled meanwhile, as the reader keeps that batch. The stored record stays, since the server holds it.
-     */
-    Runnable recordHandOver(PolledMessages batch, boolean delivers) {
-        long partitionId = batch.partitionId();
-        BigInteger last = batch.checkpoint().orElseThrow().offset();
-        if (commitPolicy instanceof CommitPolicy.OnRead) {
-            storedOffsets.put(partitionId, last);
-        }
-        return delivers ? recordConsumed(partitionId, last) : () -> {};
-    }
-
-    /**
      * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
      * offset before it, which the close keeps as the last consumed message. At offset 0 the server holds no offset
      * any more, and nothing of the new position is consumed.
