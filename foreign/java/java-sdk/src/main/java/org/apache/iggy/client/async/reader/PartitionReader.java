@@ -603,8 +603,8 @@ public final class PartitionReader implements AutoCloseable {
                         .thenComposeAsync(ignored -> seekThenRewind(reading), loop)
                 : flushThen();
         stores.handle((ignored, error) -> error)
-                .thenCompose(storeError -> leaveGroup(transport)
-                        .thenApply(leaveError -> storeError == null ? leaveError : storeError))
+                .thenCompose(storeError ->
+                        leaveGroup(transport).thenApply(leaveError -> storeError == null ? leaveError : storeError))
                 .whenComplete((error, ignored) -> {
                     loop.shutdown();
                     complete(closeEnded, error);
@@ -1939,12 +1939,7 @@ public final class PartitionReader implements AutoCloseable {
             ReaderSupport.OffsetWrite write,
             BooleanSupplier retries) {
         return ReaderSupport.ownedWrite(
-            transport,
-                partition.id,
-                offset,
-                context,
-                write,
-                () -> installedOwner(partition, retries));
+                transport, partition.id, offset, context, write, () -> installedOwner(partition, retries));
     }
 
     /**
@@ -1967,13 +1962,7 @@ public final class PartitionReader implements AutoCloseable {
                             },
                             loop)
                     .thenCompose(stayed -> stayed
-                            ? installedContext(
-                        transport,
-                                    options,
-                                    partition.id,
-                                    loop,
-                                    retryIntervalNanos,
-                                    retries)
+                            ? installedContext(transport, options, partition.id, loop, retryIntervalNanos, retries)
                             : CompletableFuture.completedFuture(Optional.empty()));
         } catch (RejectedExecutionException stopped) {
             return CompletableFuture.completedFuture(Optional.empty());
