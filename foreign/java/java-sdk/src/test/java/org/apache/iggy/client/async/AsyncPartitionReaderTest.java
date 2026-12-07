@@ -27,7 +27,9 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
+import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -60,6 +62,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -413,6 +416,154 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         sendTimed(1);
 
         assertThat(firstOffsets("resume", start, CommitPolicy.onRead(), 1)).containsExactly(10L);
+    }
+
+    /** Under Manual a raw store moves the stored offset back without moving the reader, and the next reader resumes. */
+    @Test
+    void shouldStoreARawOffsetBelowWhatItReadAndResumeTheNextReaderAfterItUnderManual() throws Exception {
+        Consumer consumer = Consumer.of(7L);
+        PartitionReader first = client.reader(stream, topic, consumer)
+                .partitions(List.of(0L))
+                .start(PollingStrategy.first())
+                .options(SHORT_WAIT)
+                .build()
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            assertThat(nextOffsets(first, MESSAGES_PER_PARTITION)).containsExactly(0L, 1L, 2L, 3L, 4L);
+
+            first.storeOffset(0L, BigInteger.ONE).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertThat(storedOffset(consumer, 0)).contains(BigInteger.ONE);
+            assertThat(first.lastStoredOffset(0L)).contains(BigInteger.ONE);
+            assertThat(eventually(() -> first.lastConsumedOffset(0L), BigInteger.valueOf(4)))
+                    .contains(BigInteger.valueOf(4));
+        } finally {
+            first.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(storedOffset(consumer, 0))
+                .as("a close under Manual stores nothing")
+                .contains(BigInteger.ONE);
+
+        PartitionReader second = client.reader(stream, topic, consumer)
+                .partitions(List.of(0L))
+                .options(SHORT_WAIT)
+                .build()
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            assertThat(nextOffsets(second, 3)).containsExactly(2L, 3L, 4L);
+        } finally {
+            second.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Under OnRead each read stores its end, and the next read starts after a raw store below it. */
+    @Test
+    void shouldReadAgainAfterARawStoreBelowTheLastReadUnderOnRead() throws Exception {
+        Consumer consumer = Consumer.of(8L);
+        PartitionReader reader = client.reader(stream, topic, consumer)
+                .partitions(List.of(0L))
+                .options(SHORT_WAIT.withCount(MESSAGES_PER_PARTITION).withCommit(CommitPolicy.onRead()))
+                .build()
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            assertThat(texts(reader.next().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)))
+                    .containsExactly("0:0", "0:1", "0:2", "0:3", "0:4");
+            assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.valueOf(4));
+            assertThat(storedOffset(consumer, 0)).contains(BigInteger.valueOf(4));
+
+            reader.storeOffset(0L, BigInteger.ONE).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertThat(storedOffset(consumer, 0)).contains(BigInteger.ONE);
+            assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.ONE);
+            assertThat(texts(reader.next().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)))
+                    .containsExactly("0:2", "0:3", "0:4");
+            assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.valueOf(4));
+            assertThat(eventually(() -> reader.lastConsumedOffset(0L), BigInteger.valueOf(4)))
+                    .contains(BigInteger.valueOf(4));
+        } finally {
+            reader.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(storedOffset(consumer, 0)).contains(BigInteger.valueOf(4));
+    }
+
+    /** A group member stores under the context of its assignment, so the server takes the raw store of its partition. */
+    @Test
+    void shouldStoreARawOffsetOfAPartitionAssignedToAGroupConsumer() throws Exception {
+        ConsumerGroupDetails group = client.consumerGroups()
+                .createConsumerGroup(stream, topic, "raw-store")
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        Consumer member = Consumer.group(ConsumerId.of(group.id()));
+        IggyConsumer consumer = IggyConsumer.build(
+                        client.reader(stream, topic, member).options(SHORT_WAIT))
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            ReceivedMessage message = consumer.next().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            long partition = message.partitionId();
+
+            consumer.storeOffset(partition, BigInteger.TWO).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertThat(storedOffset(member, partition)).contains(BigInteger.TWO);
+            assertThat(consumer.lastStoredOffset(partition)).contains(BigInteger.TWO);
+            BigInteger handedOver = message.checkpoint().offset();
+            assertThat(eventually(() -> consumer.lastConsumedOffset(partition), handedOver))
+                    .as("the consumer records each message it hands over")
+                    .contains(handedOver);
+        } finally {
+            consumer.shutdown().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldRefuseARawStoreOfANegativeOffsetAndOfAPartitionItDoesNotRead() throws Exception {
+        PartitionReader reader = client.reader(stream, topic, Consumer.of(9L))
+                .partitions(List.of(0L))
+                .options(SHORT_WAIT)
+                .build()
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            assertThatThrownBy(
+                            () -> reader.storeOffset(0L, BigInteger.valueOf(-1)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IggyInvalidArgumentException.class);
+            assertThatThrownBy(() -> reader.storeOffset(1L, BigInteger.ONE).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IggyValidationException.class);
+
+            assertThat(reader.lastStoredOffset(0L)).isEmpty();
+            assertThat(storedOffset(Consumer.of(9L), 0)).isEmpty();
+        } finally {
+            reader.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldStoreARawOffsetWithABlockingReader() throws Exception {
+        Consumer consumer = Consumer.of(10L);
+        try (var reader =
+                org.apache.iggy.client.blocking.reader.PartitionReader.build(client.reader(stream, topic, consumer)
+                        .partitions(List.of(0L))
+                        .start(PollingStrategy.first())
+                        .options(SHORT_WAIT))) {
+            assertThat(texts(reader.next())).containsExactly("0:0", "0:1", "0:2", "0:3", "0:4");
+
+            reader.storeOffset(0L, BigInteger.valueOf(3));
+
+            assertThat(storedOffset(consumer, 0)).contains(BigInteger.valueOf(3));
+            assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.valueOf(3));
+            assertThat(reader.lastConsumedOffset(0L)).contains(BigInteger.valueOf(4));
+            assertThatThrownBy(() -> reader.storeOffset(1L, BigInteger.ONE))
+                    .isInstanceOf(IggyValidationException.class);
+        }
+    }
+
+    /** The offset that {@code offset} reports once it reaches {@code expected}, or the last one after the timeout. */
+    private static Optional<BigInteger> eventually(Supplier<Optional<BigInteger>> offset, BigInteger expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        Optional<BigInteger> current = offset.get();
+        while (!current.equals(Optional.of(expected)) && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+            current = offset.get();
+        }
+        return current;
     }
 
     private Map<Long, List<String>> readAll(PartitionReader reader, long messages) throws Exception {

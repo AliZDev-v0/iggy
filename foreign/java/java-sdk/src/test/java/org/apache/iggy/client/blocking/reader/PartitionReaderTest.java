@@ -21,10 +21,12 @@ package org.apache.iggy.client.blocking.reader;
 
 import org.apache.iggy.client.async.reader.PartitionReaderTestAccess;
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -99,6 +101,22 @@ class PartitionReaderTest {
         access.refuseTransiently(ownerRead);
 
         assertThat(access.readsNothingForTwoRetryIntervals()).isTrue();
+    }
+
+    @Test
+    void shouldStoreARawOffsetAndReportItWithTheLastConsumedOffset() throws Exception {
+        var access = PartitionReaderTestAccess.standalone(PollOptions.waitFor(Duration.ofSeconds(1)), 1L);
+        try (PartitionReader reader = PartitionReader.of(access.reader())) {
+            access.answer(access.nextRead(), 1L, 3L, 4L);
+            reader.next(TIMEOUT);
+
+            reader.storeOffset(1L, BigInteger.ONE);
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
+            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.valueOf(4));
+            assertThatThrownBy(() -> reader.storeOffset(2L, BigInteger.ONE))
+                    .isInstanceOf(IggyValidationException.class);
+        }
     }
 
     @Test
