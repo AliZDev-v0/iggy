@@ -446,8 +446,8 @@ public final class PartitionReader implements AutoCloseable {
     /**
      * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, a {@link #storeOffset},
      * an automatic store, a seek or the close, or empty before the first. A delete empties it. Under {@code OnRead} it
-     * is also the end of each batch handed over, which its read stored. A store by another member or session does not
-     * change it.
+     * is also the end of each read, which the server stored with the read, so it can be ahead of the batches handed
+     * over. A store by another member or session does not change it.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transportWithOffsetTracker.getStoredOffset(partitionId);
@@ -751,7 +751,6 @@ public final class PartitionReader implements AutoCloseable {
                                 partition.seeks.pollFirst();
                                 if (error == null) {
                                     move(partition, found);
-                                    transportWithOffsetTracker.recordSeek(partition.id, found);
                                 }
                                 endSeek(partition, seek, error);
                             }
@@ -830,7 +829,8 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * Starts a new generation of the partition at {@code target}, without its queued batches and late replies. Under
-     * {@code OnRead} the writes of the seek moved the stored offset before an offset target.
+     * {@code OnRead} the writes of the seek moved the stored offset before an offset target, so the caller must have
+     * written it, since the offset tracker records it as stored.
      */
     private void move(Partition partition, PollingStrategy target) {
         seekGenerations.put(partition.id, ++lastGeneration);
@@ -862,6 +862,7 @@ public final class PartitionReader implements AutoCloseable {
                 partition.position = PollingStrategy.next();
             }
         }
+        transportWithOffsetTracker.recordMove(partition.id, target);
     }
 
     private void endSeek(Partition partition, Seek seek, Throwable error) {
@@ -1760,7 +1761,6 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-
             if (!waiter.complete(entry.batch)) {
                 queue.addFirst(entry);
                 continue;
