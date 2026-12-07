@@ -263,7 +263,6 @@ public final class PartitionReader implements AutoCloseable {
 
     /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
-        transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
@@ -271,6 +270,7 @@ public final class PartitionReader implements AutoCloseable {
                     partition.firstDelivered = checkpoint.offset();
                 }
                 partition.delivered = checkpoint;
+                transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
             }
             return null;
         });
