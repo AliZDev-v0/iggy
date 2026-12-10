@@ -1761,13 +1761,13 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            if (!waiter.complete(entry.batch)) {
-                queue.addFirst(entry);
-                continue;
-            }
             Partition partition = partitions.get(entry.partition);
             if (waiting.delivers && partition != null && entry.generation == partition.generation) {
-                delivered(partition, entry.batch);
+                waiter.thenRun(() -> delivered(partition, entry.batch));
+            }
+
+            if (!waiter.complete(entry.batch)) {
+                queue.addFirst(entry);
             }
         }
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
