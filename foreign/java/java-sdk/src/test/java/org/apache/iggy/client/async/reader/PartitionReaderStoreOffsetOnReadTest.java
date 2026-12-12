@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
+import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingKind;
@@ -182,6 +183,71 @@ class PartitionReaderStoreOffsetOnReadTest {
         } finally {
             consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+    }
+
+    /** The close ends the reader, so a store that starts after it fails as a call of a closed reader and writes nothing. */
+    @Test
+    void shouldFailAStoreThatStartsAfterTheCloseAndWriteNothingUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        CompletableFuture<Void> stored = reader.storeOffset(1L, BigInteger.valueOf(5));
+
+        assertThatThrownBy(() -> stored.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyClientException.class);
+        assertThat(transport.sent).isEmpty();
+        assertThat(transport.offsets).isEmpty();
+    }
+
+    /**
+     * The close waits for a store on the wire, and refuses each store that starts once it began. So a store of another
+     * partition that starts then fails and writes nothing beside the store that the close waited for.
+     */
+    @Test
+    void shouldFailAStoreThatStartsWhileTheCloseWaitsForAStoreOnTheWireUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L, 2L);
+        CompletableFuture<Void> storeReply = new CompletableFuture<>();
+        transport.storeReply = storeReply;
+        CompletableFuture<Void> first = reader.storeOffset(1L, BigInteger.valueOf(5));
+        await(() -> !transport.sent.isEmpty());
+
+        CompletableFuture<Void> closed = reader.closeAsync();
+        CompletableFuture<Void> second = reader.storeOffset(2L, BigInteger.valueOf(3));
+
+        assertThatThrownBy(() -> second.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyClientException.class);
+        assertThat(closed).as("the close waits for the store on the wire").isNotDone();
+        storeReply.complete(null);
+        first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.sent).containsExactly(new FakeTransport.Store(1L, 5L));
+        assertThat(transport.offsets).isEqualTo(Map.of(1L, 5L));
+    }
+
+    /**
+     * A store that the caller cancels while it looks up the stored offset stops before its write. The close goes on
+     * once the lookup ends, and the cancelled store writes nothing.
+     */
+    @Test
+    void shouldWriteNothingForAStoreCancelledBeforeItsWriteWhenClosingUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        CompletableFuture<Void> lookupReply = new CompletableFuture<>();
+        transport.lookupReply = lookupReply;
+        int lookups = transport.lookups.size();
+        CompletableFuture<Void> stored = reader.storeOffset(1L, BigInteger.valueOf(5));
+        await(() -> transport.lookups.size() > lookups);
+
+        assertThat(stored.cancel(false)).isTrue();
+        CompletableFuture<Void> closed = reader.closeAsync();
+        lookupReply.complete(null);
+        closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(stored).isCancelled();
+        assertThat(transport.sent).isEmpty();
+        assertThat(transport.offsets).isEmpty();
     }
 
     /** Where the server starts a read of {@code target}: at the offset that it names, else after the stored offset. */

@@ -486,6 +486,46 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         assertThat(storedOffset(consumer, 0)).contains(BigInteger.valueOf(4));
     }
 
+    /**
+     * Under OnRead a raw store ahead of the held messages is a seek to the offset after it: the consumer drops the
+     * messages up to it, reads on after it, counts it as the last consumed message, and the close keeps the last
+     * message handed over after it.
+     */
+    @Test
+    void shouldReadOnAfterARawStoreAheadOfTheHeldMessagesAndKeepItAtCloseUnderOnRead() throws Exception {
+        Consumer consumer = Consumer.of(10L);
+        IggyConsumer reader = IggyConsumer.build(client.reader(stream, topic, consumer)
+                        .partitions(List.of(0L))
+                        .options(SHORT_WAIT.withCount(MESSAGES_PER_PARTITION).withCommit(CommitPolicy.onRead())))
+                .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        try {
+            assertThat(reader.next()
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                            .checkpoint()
+                            .offset())
+                    .isEqualTo(BigInteger.ZERO);
+
+            reader.storeOffset(0L, BigInteger.TWO).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertThat(storedOffset(consumer, 0)).contains(BigInteger.TWO);
+            assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.TWO);
+            assertThat(reader.lastConsumedOffset(0L).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    .as("the stored offset counts as the last consumed message")
+                    .contains(BigInteger.TWO);
+            assertThat(reader.next()
+                            .get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                            .checkpoint()
+                            .offset())
+                    .as("the messages up to the stored offset are never handed over")
+                    .isEqualTo(BigInteger.valueOf(3));
+        } finally {
+            reader.shutdown().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+        assertThat(storedOffset(consumer, 0))
+                .as("the close moves the offset back to the last message handed over, after the store")
+                .contains(BigInteger.valueOf(3));
+    }
+
     /** A group member stores under the context of its assignment, so the server takes the raw store of its partition. */
     @Test
     void shouldStoreARawOffsetOfAPartitionAssignedToAGroupConsumer() throws Exception {
