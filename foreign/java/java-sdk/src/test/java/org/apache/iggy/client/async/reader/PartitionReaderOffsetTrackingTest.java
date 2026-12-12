@@ -200,7 +200,9 @@ class PartitionReaderOffsetTrackingTest {
 
             assertThat(transport.offsets).isEqualTo(Map.of(1L, 0L));
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ZERO);
-            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.TWO);
+            assertThat(reader.lastConsumedOffset(1L).join())
+                    .as("a raw store under OnRead is a seek, so the stored offset counts as consumed")
+                    .contains(BigInteger.ZERO);
 
             CompletableFuture<PolledMessages> second = reader.next();
             Read read = transport.nextRead();

@@ -160,6 +160,10 @@ public final class IggyConsumer {
      * once it succeeds.
      */
     public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        if (reader.commitsOnRead()) {
+            PollingStrategy seek = PollingStrategy.offset(offset.add(BigInteger.ONE));
+            return seek(partitionId, seek);
+        }
         return reader.storeOffset(partitionId, offset);
     }
 

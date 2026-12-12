@@ -93,10 +93,6 @@ class PartitionReaderConsumedOffsetTest {
         assertThat(seen).containsExactly(consumed(0), consumed(1), consumed(2), consumed(3), consumed(4));
     }
 
-    /**
-     * Under OnRead a raw store is a seek to the offset after it, as the javadoc of {@code storeOffset} says, so the
-     * stored offset counts as the last consumed message.
-     */
     @Test
     void shouldReportARawStoreAsTheLastConsumedOffsetUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
