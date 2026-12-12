@@ -60,7 +60,7 @@ class PartitionReaderOffsetTrackingTest {
         FakeTransport transport = new FakeTransport(false);
         PartitionReader reader = standalone(transport, MANUAL, 1L);
         try {
-            assertThat(reader.lastConsumedOffset(1L)).isEmpty();
+            assertThat(reader.lastConsumedOffset(1L).join()).isEmpty();
             assertThat(reader.lastStoredOffset(1L)).isEmpty();
             transport.nextRead().answer(section(1, 3, 4));
 
@@ -73,7 +73,7 @@ class PartitionReaderOffsetTrackingTest {
             reader.commit(batch.checkpointAt(0).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
-            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.valueOf(4));
+            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.valueOf(4));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
@@ -92,7 +92,7 @@ class PartitionReaderOffsetTrackingTest {
             reader.storeOffset(1L, BigInteger.ONE).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
-            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.valueOf(4));
+            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.valueOf(4));
             assertThat(transport.written).last().isEqualTo(FakeTransport.CONTEXT);
 
             reader.commit(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -200,7 +200,7 @@ class PartitionReaderOffsetTrackingTest {
 
             assertThat(transport.offsets).isEqualTo(Map.of(1L, 0L));
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ZERO);
-            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.TWO);
+            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.TWO);
 
             CompletableFuture<PolledMessages> second = reader.next();
             Read read = transport.nextRead();
@@ -230,13 +230,13 @@ class PartitionReaderOffsetTrackingTest {
             reader.seek(1L, PollingStrategy.offset(BigInteger.valueOf(3)))
                     .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.TWO);
+            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.TWO);
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
 
             reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(transport.offsets).isEmpty();
-            assertThat(reader.lastConsumedOffset(1L)).isEmpty();
+            assertThat(reader.lastConsumedOffset(1L).join()).isEmpty();
             assertThat(reader.lastStoredOffset(1L)).isEmpty();
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -254,7 +254,7 @@ class PartitionReaderOffsetTrackingTest {
 
             reader.seek(1L, PollingStrategy.offset(BigInteger.ZERO)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.valueOf(4));
+            assertThat(reader.lastConsumedOffset(1L).join()).contains(BigInteger.valueOf(4));
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -277,7 +277,7 @@ class PartitionReaderOffsetTrackingTest {
         partitionTwo.answer(section(2, 4, 5));
         await(() -> reader.lastStoredOffset(2L).isPresent());
         assertThat(reader.lastStoredOffset(2L)).contains(BigInteger.valueOf(5));
-        assertThat(reader.lastConsumedOffset(2L))
+        assertThat(reader.lastConsumedOffset(2L).join())
                 .as("nothing of partition 2 was handed over")
                 .isEmpty();
 
@@ -287,10 +287,8 @@ class PartitionReaderOffsetTrackingTest {
         assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ONE);
     }
 
-    // The reader completes the call before it records the batch as consumed, so the record can come a moment later.
     private static void awaitConsumed(PartitionReader reader, long partition, long offset) throws Exception {
-        Optional<BigInteger> expected = Optional.of(BigInteger.valueOf(offset));
-        await(() -> reader.lastConsumedOffset(partition).equals(expected));
-        assertThat(reader.lastConsumedOffset(partition)).isEqualTo(expected);
+        assertThat(reader.lastConsumedOffset(partition).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .contains(BigInteger.valueOf(offset));
     }
 }

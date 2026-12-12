@@ -134,16 +134,15 @@ class IggyConsumerTest {
         CompletableFuture<ReceivedMessage> first = consumer.next();
         transport.nextRead().answer(section(1, 0, 1, 2, 3));
         offset(first);
-        await(() -> consumer.lastConsumedOffset(1L).isPresent());
 
-        assertThat(consumer.lastConsumedOffset(1L)).contains(BigInteger.ZERO);
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ZERO);
         assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
 
         offset(consumer.next());
-        await(() -> consumer.lastConsumedOffset(1L).equals(Optional.of(BigInteger.ONE)));
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ONE);
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
-        assertThat(consumer.lastConsumedOffset(1L)).contains(BigInteger.ONE);
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ONE);
         assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
     }
 

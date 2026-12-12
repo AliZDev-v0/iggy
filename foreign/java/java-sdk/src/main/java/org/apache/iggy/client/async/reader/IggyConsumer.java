@@ -196,7 +196,7 @@ public final class IggyConsumer {
      * The offset of the last message that this consumer handed over from {@code partitionId}, or empty until it handed
      * one over. See {@link PartitionReader#lastConsumedOffset}.
      */
-    public Optional<BigInteger> lastConsumedOffset(long partitionId) {
+    public CompletableFuture<Optional<BigInteger>> lastConsumedOffset(long partitionId) {
         return reader.lastConsumedOffset(partitionId);
     }
 

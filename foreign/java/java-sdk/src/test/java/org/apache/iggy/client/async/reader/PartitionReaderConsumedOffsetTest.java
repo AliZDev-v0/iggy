@@ -20,9 +20,7 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
-import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.PolledMessages;
-import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
@@ -46,12 +44,9 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.next;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.offsets;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The last consumed offset that the caller reads once the reader or the consumer hands a message over. */
 class PartitionReaderConsumedOffsetTest {
-    private static final long UNREAD_PARTITION = 999L;
-
     /** A callback on the future of {@code next()} reads the end of the batch that the future carries. */
     @Test
     void shouldReportTheBatchAsConsumedOnceTheFutureOfNextCompletes() throws Exception {
@@ -59,10 +54,10 @@ class PartitionReaderConsumedOffsetTest {
         PartitionReader reader = standalone(transport, MANUAL, 1L);
         try {
             CompletableFuture<Optional<BigInteger>> first =
-                    reader.next().thenApply(batch -> reader.lastConsumedOffset(1L));
+                    reader.next().thenCompose(batch -> reader.lastConsumedOffset(1L));
             transport.nextRead().answer(section(1, 3, 4));
             CompletableFuture<Optional<BigInteger>> second =
-                    reader.next().thenApply(batch -> reader.lastConsumedOffset(1L));
+                    reader.next().thenCompose(batch -> reader.lastConsumedOffset(1L));
             transport.nextRead().answer(section(1, 5, 6));
 
             assertThat(List.of(
@@ -86,8 +81,7 @@ class PartitionReaderConsumedOffsetTest {
         List<Optional<BigInteger>> seen = new CopyOnWriteArrayList<>();
         try {
             consumer.consume(message -> {
-                seen.add(consumer.lastConsumedOffset(message.partitionId()));
-                return CompletableFuture.completedFuture(null);
+                return consumer.lastConsumedOffset(message.partitionId()).thenAccept(seen::add);
             });
             transport.nextRead().answer(section(1, 0, 1, 2));
             transport.nextRead().answer(section(1, 3, 4));
@@ -116,7 +110,7 @@ class PartitionReaderConsumedOffsetTest {
             reader.storeOffset(1L, BigInteger.ZERO).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.ZERO);
-            assertThat(reader.lastConsumedOffset(1L)).isEqualTo(consumed(0));
+            assertThat(reader.lastConsumedOffset(1L).join()).isEqualTo(consumed(0));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
@@ -157,11 +151,10 @@ class PartitionReaderConsumedOffsetTest {
             await(() -> reader.partitions().equals(List.of(1L)));
 
             PolledMessages batch = next(reader);
-            awaitLoop(reader);
 
             assertThat(batch.partitionId()).isEqualTo(2L);
             assertThat(offsets(batch)).containsExactly(4L, 5L);
-            assertThat(reader.lastConsumedOffset(2L)).isEqualTo(consumed(5));
+            assertThat(reader.lastConsumedOffset(2L).join()).isEqualTo(consumed(5));
         } finally {
             closeGroupReader(reader, transport);
         }
@@ -169,12 +162,5 @@ class PartitionReaderConsumedOffsetTest {
 
     private static Optional<BigInteger> consumed(long offset) {
         return Optional.of(BigInteger.valueOf(offset));
-    }
-
-    /** Waits for the loop tasks queued before, so a record that one of them makes is visible. */
-    private static void awaitLoop(PartitionReader reader) {
-        assertThatThrownBy(() -> reader.seek(UNREAD_PARTITION, PollingStrategy.next())
-                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
-                .hasCauseInstanceOf(IggyValidationException.class);
     }
 }

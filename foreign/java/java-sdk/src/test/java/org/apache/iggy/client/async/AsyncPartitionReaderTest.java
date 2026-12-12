@@ -435,7 +435,7 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
 
             assertThat(storedOffset(consumer, 0)).contains(BigInteger.ONE);
             assertThat(first.lastStoredOffset(0L)).contains(BigInteger.ONE);
-            assertThat(eventually(() -> first.lastConsumedOffset(0L), BigInteger.valueOf(4)))
+            assertThat(eventually(() -> first.lastConsumedOffset(0L).join(), BigInteger.valueOf(4)))
                     .contains(BigInteger.valueOf(4));
         } finally {
             first.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -478,7 +478,7 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
             assertThat(texts(reader.next().get(TIMEOUT_SECONDS, TimeUnit.SECONDS)))
                     .containsExactly("0:2", "0:3", "0:4");
             assertThat(reader.lastStoredOffset(0L)).contains(BigInteger.valueOf(4));
-            assertThat(eventually(() -> reader.lastConsumedOffset(0L), BigInteger.valueOf(4)))
+            assertThat(eventually(() -> reader.lastConsumedOffset(0L).join(), BigInteger.valueOf(4)))
                     .contains(BigInteger.valueOf(4));
         } finally {
             reader.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -505,7 +505,7 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
             assertThat(storedOffset(member, partition)).contains(BigInteger.TWO);
             assertThat(consumer.lastStoredOffset(partition)).contains(BigInteger.TWO);
             BigInteger handedOver = message.checkpoint().offset();
-            assertThat(eventually(() -> consumer.lastConsumedOffset(partition), handedOver))
+            assertThat(eventually(() -> consumer.lastConsumedOffset(partition).join(), handedOver))
                     .as("the consumer records each message it hands over")
                     .contains(handedOver);
         } finally {

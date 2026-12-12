@@ -438,9 +438,19 @@ public final class PartitionReader implements AutoCloseable {
      * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it, except
      * under {@code OnRead}: a seek that stores the offset before its target makes it that offset, as the close keeps
      * it, and a seek to offset 0 empties it.
+     *
+     * <p>The reader records a handed over message on its loop, so the answer runs there too: it sees every message
+     * handed over before the call, also by a callback on the future that carried the message.
      */
-    public Optional<BigInteger> lastConsumedOffset(long partitionId) {
-        return transport.getConsumedOffset(partitionId);
+    public CompletableFuture<Optional<BigInteger>> lastConsumedOffset(long partitionId) {
+        CompletableFuture<Optional<BigInteger>> result = new CompletableFuture<>();
+        try {
+            loop.execute(() -> result.complete(transport.getConsumedOffset(partitionId)));
+        } catch (RejectedExecutionException closedReader) {
+            // A closed reader records nothing more, and the close keeps the last consumed offset readable.
+            result.complete(transport.getConsumedOffset(partitionId));
+        }
+        return result;
     }
 
     /**
@@ -1761,13 +1771,13 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            Partition partition = partitions.get(entry.partition);
-            if (waiting.delivers && partition != null && entry.generation == partition.generation) {
-                waiter.thenRun(() -> delivered(partition, entry.batch));
-            }
-
             if (!waiter.complete(entry.batch)) {
                 queue.addFirst(entry);
+                continue;
+            }
+            Partition partition = partitions.get(entry.partition);
+            if (waiting.delivers && partition != null && entry.generation == partition.generation) {
+                delivered(partition, entry.batch);
             }
         }
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
