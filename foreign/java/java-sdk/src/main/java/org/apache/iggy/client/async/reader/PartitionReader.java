@@ -265,7 +265,10 @@ public final class PartitionReader implements AutoCloseable {
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
-            if (partition != null && partition.owners.named(checkpoint.context())) {
+            if (partition == null && onRead) {
+                // Under OnRead a partition that left still hands over what the server stored for it.
+                transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
+            } else if (partition != null && partition.owners.named(checkpoint.context())) {
                 if (partition.firstDelivered == null) {
                     partition.firstDelivered = checkpoint.offset();
                 }
@@ -1782,6 +1785,10 @@ public final class PartitionReader implements AutoCloseable {
             Partition partition = partitions.get(entry.partition);
             if (waiting.delivers && partition != null && entry.generation == partition.generation) {
                 delivered(partition, entry.batch);
+            } else if (waiting.delivers && partition == null) {
+                // Under OnRead a partition that left still hands over what the server stored for it.
+                Checkpoint last = entry.batch.checkpoint().orElseThrow();
+                transport.recordConsumed(last.partitionId(), last.offset());
             }
         }
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
