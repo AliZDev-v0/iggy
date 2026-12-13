@@ -187,7 +187,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     }
 
     @Override
-    public  Optional<TopicDirectory> directory() {
-      return transport.directory();
+    public Optional<TopicDirectory> directory() {
+        return transport.directory();
     }
 }
