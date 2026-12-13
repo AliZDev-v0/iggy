@@ -261,19 +261,19 @@ public final class PartitionReader implements AutoCloseable {
         return waitForBatch(false);
     }
 
-    /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
+    /**
+     * Records one message that an {@link IggyConsumer} handed over as consumed, and as delivered unless an earlier
+     * assignment read it.
+     */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
         return call(() -> {
+            transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
             Partition partition = assignedOrLeft(checkpoint.partitionId());
-            if (partition == null && onRead) {
-                // Under OnRead a partition that left still hands over what the server stored for it.
-                transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
-            } else if (partition != null && partition.owners.named(checkpoint.context())) {
+            if (partition != null && partition.owners.named(checkpoint.context())) {
                 if (partition.firstDelivered == null) {
                     partition.firstDelivered = checkpoint.offset();
                 }
                 partition.delivered = checkpoint;
-                transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
             }
             return null;
         });
@@ -1786,13 +1786,13 @@ public final class PartitionReader implements AutoCloseable {
                 queue.addFirst(entry);
                 continue;
             }
-            Partition partition = partitions.get(entry.partition);
-            if (waiting.delivers && partition != null && entry.generation == partition.generation) {
-                delivered(partition, entry.batch);
-            } else if (waiting.delivers && partition == null) {
-                // Under OnRead a partition that left still hands over what the server stored for it.
+            if (waiting.delivers) {
                 Checkpoint last = entry.batch.checkpoint().orElseThrow();
                 transport.recordConsumed(last.partitionId(), last.offset());
+                Partition partition = partitions.get(entry.partition);
+                if (partition != null && entry.generation == partition.generation) {
+                    delivered(partition, entry.batch);
+                }
             }
         }
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
@@ -1823,7 +1823,6 @@ public final class PartitionReader implements AutoCloseable {
             partition.firstDelivered = batch.messages().get(0).header().offset();
         }
         partition.delivered = last;
-        transport.recordConsumed(last.partitionId(), last.offset());
         CommitAfter after = autoCommit.map(AutoCommit::after).orElse(CommitAfter.MARKED);
         if (after == CommitAfter.DELIVERY) {
             count(partition, last, batch.messages().size(), true);

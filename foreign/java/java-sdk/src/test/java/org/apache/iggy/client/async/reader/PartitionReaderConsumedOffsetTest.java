@@ -156,6 +156,61 @@ class PartitionReaderConsumedOffsetTest {
         }
     }
 
+    /** A queued batch of a partition that left and came back is handed over, so it is the last one consumed. */
+    @Test
+    void shouldReportABatchOfAPartitionThatCameBackAsConsumedUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, ON_READ);
+        try {
+            assignment(transport, 1L);
+            CompletableFuture<PolledMessages> first = reader.next();
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            CompletableFuture<PolledMessages> cancelled = reader.next();
+            Read queued = transport.nextRead(reader);
+            assertThat(cancelled.cancel(false)).isTrue();
+            queued.answer(section(1, 3, 4));
+            assignment(transport);
+            await(() -> reader.partitions().isEmpty());
+            assignment(transport, 1L);
+            await(() -> reader.partitions().equals(List.of(1L)));
+
+            PolledMessages batch = next(reader);
+
+            assertThat(offsets(batch)).containsExactly(3L, 4L);
+            assertThat(reader.lastConsumedOffset(1L).join()).isEqualTo(consumed(4));
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
+    /** The consumer hands a held message of a partition that left over under Manual, so it is the last consumed. */
+    @Test
+    void shouldReportAHeldMessageOfAPartitionThatLeftAsConsumedUnderManual() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        IggyConsumer consumer = IggyConsumer.build(
+                        PartitionReader.builder(transport).options(MANUAL).retryInterval(RETRY_INTERVAL))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            assignment(transport, 1L, 2L);
+            CompletableFuture<ReceivedMessage> firstMessage = consumer.next();
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            ReceivedMessage first = firstMessage.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            consumer.commit(first.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assignment(transport, 2L);
+            await(() -> consumer.partitions().equals(List.of(2L)));
+
+            ReceivedMessage second = consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(second.partitionId()).isEqualTo(1L);
+            assertThat(second.checkpoint().offset()).isEqualTo(BigInteger.ONE);
+            assertThat(consumer.lastConsumedOffset(1L).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .isEqualTo(consumed(1));
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
     private static Optional<BigInteger> consumed(long offset) {
         return Optional.of(BigInteger.valueOf(offset));
     }
