@@ -74,6 +74,27 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(4L)).isEmpty();
     }
 
+    /** The server keeps a higher stored offset over the end of a committing read from an explicit offset. */
+    @Test
+    void shouldKeepAHigherStoredOffsetOverTheEndOfACommittingReadBelowIt() throws Exception {
+        tracker.store(1L, BigInteger.valueOf(99), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        CompletableFuture<List<FetchedMessages>> below =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 5, 6));
+        below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(99));
+        assertThat(transport.offsets).containsEntry(1L, 99L);
+
+        CompletableFuture<List<FetchedMessages>> above =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 100, 101));
+        above.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
+    }
+
     @Test
     void shouldRecordNothingForAReadWithoutACommit() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =

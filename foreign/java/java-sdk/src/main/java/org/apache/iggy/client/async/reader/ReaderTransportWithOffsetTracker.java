@@ -122,12 +122,15 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return read;
     }
 
-    /** A committing read stored the offset of the last message of each section that returned messages. */
+    /**
+     * A committing read stored the offset of the last message of each section that returned messages, unless the
+     * server held a higher one: it never moves the offset back for a read, as one from an explicit offset could.
+     */
     private void recordRead(FetchedMessages section) {
         if (section.status() == FetchedMessages.STATUS_OK
                 && section.count() > 0
                 && section.recoveryOperationId().isEmpty()) {
-            storedOffsets.put(section.partitionId(), section.nextOffset().subtract(BigInteger.ONE));
+            storedOffsets.merge(section.partitionId(), section.nextOffset().subtract(BigInteger.ONE), BigInteger::max);
         }
     }
 
