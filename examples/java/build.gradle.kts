@@ -130,3 +130,20 @@ tasks.register<JavaExec>("runTcpTlsConsumer") {
     classpath = sourceSets["main"].runtimeClasspath
     mainClass.set("org.apache.iggy.examples.tcptls.consumer.TcpTlsConsumer")
 }
+
+// Local playground for the offset methods. Each task reads commands from the console.
+listOf(
+    "ConsoleProducer",
+    "ManualConsumer",
+    "AutoConsumer",
+    "OnReadConsumer",
+    "ManualGroupConsumer",
+    "AutoGroupConsumer",
+    "OnReadGroupConsumer",
+).forEach { name ->
+    tasks.register<JavaExec>("runManageTest$name") {
+        classpath = sourceSets["main"].runtimeClasspath
+        mainClass.set("org.apache.iggy.examples.offset.managetest.$name")
+        standardInput = System.`in`
+    }
+}
