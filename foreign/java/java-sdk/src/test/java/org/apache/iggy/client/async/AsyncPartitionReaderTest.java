@@ -27,7 +27,6 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
@@ -563,7 +562,7 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         try {
             assertThatThrownBy(
                             () -> reader.storeOffset(0L, BigInteger.valueOf(-1)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(IggyInvalidArgumentException.class);
+                    .hasCauseInstanceOf(IggyValidationException.class);
             assertThatThrownBy(() -> reader.storeOffset(1L, BigInteger.ONE).get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
                     .hasCauseInstanceOf(IggyValidationException.class);
 

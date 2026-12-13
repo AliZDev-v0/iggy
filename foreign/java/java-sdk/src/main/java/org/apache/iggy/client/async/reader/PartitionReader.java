@@ -350,6 +350,10 @@ public final class PartitionReader implements AutoCloseable {
      *         and for a partition that this reader does not read, or with the error of the store
      */
     public CompletableFuture<Void> storeOffset(long partitionId, BigInteger offset) {
+        // Under OnRead a target of 0 or below is a seek that deletes the stored offset.
+        if (!ReaderSupport.validOffset(offset)) {
+            return CompletableFuture.failedFuture(invalid("Offset " + offset + " is not an unsigned 64-bit offset"));
+        }
         if (onRead) {
             PollingStrategy seek = PollingStrategy.offset(offset.add(BigInteger.ONE));
             return seek(partitionId, seek);

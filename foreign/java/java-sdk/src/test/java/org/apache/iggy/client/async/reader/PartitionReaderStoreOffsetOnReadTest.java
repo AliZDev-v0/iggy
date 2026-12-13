@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingKind;
@@ -248,6 +249,68 @@ class PartitionReaderStoreOffsetOnReadTest {
         assertThat(stored).isCancelled();
         assertThat(transport.sent).isEmpty();
         assertThat(transport.offsets).isEmpty();
+    }
+
+    /** A negative offset would seek to offset 0 or below, which deletes the stored offset. */
+    @Test
+    void shouldRefuseAnOffsetOutsideTheUnsigned64BitRangeAndWriteNothingUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            CompletableFuture<PolledMessages> first = reader.next();
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            for (BigInteger offset :
+                    List.of(BigInteger.valueOf(-1), BigInteger.valueOf(-2), BigInteger.ONE.shiftLeft(64))) {
+                assertInvalidCommand(reader.storeOffset(1L, offset));
+            }
+
+            assertThat(transport.deleted).isEmpty();
+            assertThat(transport.sent).isEmpty();
+            assertThat(transport.offsets).isEqualTo(Map.of(1L, 2L));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.TWO);
+            CompletableFuture<PolledMessages> second = reader.next();
+            assertThat(transport.nextRead().targets().get(1L).kind()).isEqualTo(PollingKind.Next);
+            second.cancel(false);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The consumer refuses a negative offset without a seek, so it keeps the held messages of the partition. */
+    @Test
+    void shouldRefuseANegativeOffsetAndKeepTheHeldMessagesOfAConsumerUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = IggyConsumer.build(PartitionReader.builder(transport)
+                        .partitions(List.of(1L))
+                        .options(ON_READ.withCount(3))
+                        .retryInterval(RETRY_INTERVAL))
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            CompletableFuture<ReceivedMessage> first = consumer.next();
+            transport.nextRead().answer(section(1, 0, 1, 2));
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertInvalidCommand(consumer.storeOffset(1L, BigInteger.valueOf(-1)));
+
+            assertThat(transport.deleted).isEmpty();
+            assertThat(transport.offsets).isEqualTo(Map.of(1L, 2L));
+            assertThat(consumer.next()
+                            .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                            .checkpoint()
+                            .offset())
+                    .isEqualTo(BigInteger.ONE);
+        } finally {
+            consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static void assertInvalidCommand(CompletableFuture<Void> stored) {
+        assertThatThrownBy(() -> stored.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyValidationException.class)
+                .satisfies(error -> assertThat(((IggyValidationException) error.getCause()).getErrorCode())
+                        .isEqualTo(IggyErrorCode.INVALID_COMMAND));
     }
 
     /** Where the server starts a read of {@code target}: at the offset that it names, else after the stored offset. */
