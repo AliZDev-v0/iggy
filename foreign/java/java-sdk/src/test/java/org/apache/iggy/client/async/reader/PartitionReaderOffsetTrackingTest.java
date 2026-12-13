@@ -104,6 +104,81 @@ class PartitionReaderOffsetTrackingTest {
         }
     }
 
+    /** A commit right after a raw store sends while the raw store waits for its reply. */
+    @Test
+    void shouldSendTheSameCommitAgainWhileARawStoreWaitsForItsReply() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 3, 4));
+            PolledMessages batch = next(reader);
+            reader.commit(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            CompletableFuture<Void> reply = new CompletableFuture<>();
+            transport.storeReply = reply;
+
+            CompletableFuture<Void> raw = reader.storeOffset(1L, BigInteger.ONE);
+            CompletableFuture<Void> commit = reader.commit(batch.checkpointAt(1).orElseThrow());
+            await(() -> transport.sent.size() == 3);
+            reply.complete(null);
+            raw.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            commit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.sent).containsExactly(new Store(1, 4), new Store(1, 1), new Store(1, 4));
+        } finally {
+            transport.storeReply = CompletableFuture.completedFuture(null);
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** A commit sent before a raw store, whose reply comes after it, does not make the next commit skip. */
+    @Test
+    void shouldSendACommitAfterARawStoreThatOvertookAnEarlierCommit() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, MANUAL, 1L);
+        try {
+            transport.nextRead().answer(section(1, 3, 4));
+            PolledMessages batch = next(reader);
+            CompletableFuture<Void> reply = new CompletableFuture<>();
+            transport.storeReply = reply;
+            CompletableFuture<Void> first = reader.commit(batch.checkpointAt(1).orElseThrow());
+            CompletableFuture<Void> raw = reader.storeOffset(1L, BigInteger.ONE);
+            await(() -> transport.sent.size() == 2);
+            transport.storeReply = CompletableFuture.completedFuture(null);
+            reply.complete(null);
+            first.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            raw.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            reader.commit(batch.checkpointAt(1).orElseThrow()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.sent).containsExactly(new Store(1, 4), new Store(1, 1), new Store(1, 4));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** The close of an Auto reader stores the counted position again while a raw store waits for its reply. */
+    @Test
+    void shouldStoreTheCountedPositionOnCloseWhileARawStoreWaitsForItsReplyUnderAuto() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        AutoCommit eachBatch = new AutoCommit(Optional.empty(), Optional.of(CommitEvery.batch()), CommitAfter.DELIVERY);
+        PartitionReader reader = standalone(transport, MANUAL.withCommit(CommitPolicy.auto(eachBatch)), 1L);
+        transport.nextRead().answer(section(1, 0, 1));
+        next(reader);
+        await(() -> !transport.stores.isEmpty());
+        CompletableFuture<Void> reply = new CompletableFuture<>();
+        transport.storeReply = reply;
+
+        CompletableFuture<Void> raw = reader.storeOffset(1L, BigInteger.ZERO);
+        await(() -> transport.sent.size() == 2);
+        CompletableFuture<Void> closed = reader.closeAsync();
+        await(() -> transport.sent.size() == 3);
+        reply.complete(null);
+        raw.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.sent).containsExactly(new Store(1, 1), new Store(1, 0), new Store(1, 1));
+    }
+
     @Test
     void shouldStoreTheCountedPositionAgainOnCloseAfterARawStoreUnderAuto() throws Exception {
         FakeTransport transport = new FakeTransport(false);

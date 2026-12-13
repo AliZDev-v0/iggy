@@ -327,10 +327,11 @@ public final class PartitionReader implements AutoCloseable {
                         return CompletableFuture.completedFuture(null);
                     }
                     long generation = partition.generation;
+                    long rawStores = partition.rawStores;
                     PartitionContext context = storeContext(partition, checkpoint);
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                            .thenRun(() -> run(() -> recordCommit(checkpoint, generation)));
+                            .thenRun(() -> run(() -> recordCommit(checkpoint, generation, rawStores)));
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -366,12 +367,12 @@ public final class PartitionReader implements AutoCloseable {
                         throw invalid("This reader does not read partition " + partitionId);
                     }
                     PartitionContext context = writeContext(partition, partition.context);
+                    // Cleared once sent, as a commit or a close queued behind the reply would see them otherwise.
+                    partition.rawStores++;
+                    partition.committed = null;
+                    partition.stored = null;
                     return owned(partition, offset, context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                            .thenRun(() -> run(() -> {
-                                partition.committed = null;
-                                partition.stored = null;
-                            }));
+                            .exceptionallyCompose(error -> releaseUnknown(transport, error));
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -1911,6 +1912,7 @@ public final class PartitionReader implements AutoCloseable {
             long sinceStore = Optional.ofNullable(partitions.get(store.partition.id))
                     .map(partition -> partition.sinceStore)
                     .orElse(0L);
+            long rawStores = store.partition.rawStores;
             chain = chain.thenCompose(ignored -> owned(
                             store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                     .exceptionallyCompose(error -> releaseUnknown(transport, error))
@@ -1924,17 +1926,23 @@ public final class PartitionReader implements AutoCloseable {
                                     failures.add(unwrap(error));
                                     return null;
                                 }
-                                Partition partition = store.partition;
-                                if (assignedOrLeft(partition.id) == partition && partition.delivered(checkpoint)) {
-                                    partition.stored = checkpoint;
-                                    partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
-                                    settle(left, partition);
-                                }
+                                recordCounted(store.partition, checkpoint, sinceStore, rawStores);
                                 return null;
                             },
                             loop));
         }
         return chain.thenCompose(ignored -> outcome(failures.isEmpty() ? null : failures.get(0)));
+    }
+
+    private void recordCounted(Partition partition, Checkpoint checkpoint, long sinceStore, long rawStores) {
+        if (assignedOrLeft(partition.id) != partition || !partition.delivered(checkpoint)) {
+            return;
+        }
+        if (partition.rawStores == rawStores) {
+            partition.stored = checkpoint;
+        }
+        partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
+        settle(left, partition);
     }
 
     /** The context of an offset write of {@code partition} from {@code source}, as {@link PartitionOwners#write}. */
@@ -1993,10 +2001,11 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
-    private void recordCommit(Checkpoint checkpoint, long generation) {
+    private void recordCommit(Checkpoint checkpoint, long generation, long rawStores) {
         Partition partition = assignedOrLeft(checkpoint.partitionId());
         if (partition != null
                 && partition.generation == generation
+                && partition.rawStores == rawStores
                 && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
             partition.committed = checkpoint.offset();
             settle(left, partition);

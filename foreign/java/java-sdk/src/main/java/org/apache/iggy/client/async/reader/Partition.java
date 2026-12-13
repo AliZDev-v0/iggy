@@ -83,6 +83,8 @@ final class Partition {
     boolean misrouted;
     Checkpoint counted;
     Checkpoint stored;
+    // The raw stores sent, so a commit or a counted store that went before one does not record its offset after it.
+    long rawStores;
     // The last offset delivered when the membership was lost. No owner can store up to it after the partition left.
     BigInteger deliveredAtLoss;
     long sinceStore;
