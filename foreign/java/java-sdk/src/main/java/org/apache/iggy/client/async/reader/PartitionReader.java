@@ -455,14 +455,9 @@ public final class PartitionReader implements AutoCloseable {
      * handed over before the call, also by a callback on the future that carried the message.
      */
     public CompletableFuture<Optional<BigInteger>> lastConsumedOffset(long partitionId) {
-        CompletableFuture<Optional<BigInteger>> result = new CompletableFuture<>();
-        try {
-            loop.execute(() -> result.complete(transport.getConsumedOffset(partitionId)));
-        } catch (RejectedExecutionException closedReader) {
-            // A closed reader records nothing more, and the close keeps the last consumed offset readable.
-            result.complete(transport.getConsumedOffset(partitionId));
-        }
-        return result;
+        // A closed reader records nothing more, and the close keeps the last consumed offset readable.
+        return call(() -> transport.getConsumedOffset(partitionId))
+                .exceptionally(closedReader -> transport.getConsumedOffset(partitionId));
     }
 
     /**
