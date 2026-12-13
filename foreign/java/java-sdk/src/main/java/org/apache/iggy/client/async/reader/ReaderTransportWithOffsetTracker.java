@@ -185,4 +185,9 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     public CompletableFuture<Void> abandonLost() {
         return transport.abandonLost();
     }
+
+    @Override
+    public  Optional<TopicDirectory> directory() {
+      return transport.directory();
+    }
 }
