@@ -116,26 +116,10 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     public CompletableFuture<List<FetchedMessages>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options) {
         CompletableFuture<List<FetchedMessages>> read = transport.read(targets, count, commit, options);
-        if (!commit) {
-            return read;
+        if (commit) {
+            read.thenAccept(sections -> sections.forEach(this::recordRead));
         }
-        // The record runs on the read itself, so a read that stored is recorded also after a cancel of the result.
-        CompletableFuture<List<FetchedMessages>> recorded = new CompletableFuture<>();
-        read.whenComplete((sections, error) -> {
-            if (error != null) {
-                recorded.completeExceptionally(error);
-                return;
-            }
-            sections.forEach(this::recordRead);
-            recorded.complete(sections);
-        });
-        // The transport keeps a cancelled committing read until the server settles it, so the cancel reaches it.
-        recorded.whenComplete((ignored, error) -> {
-            if (recorded.isCancelled()) {
-                read.cancel(false);
-            }
-        });
-        return recorded;
+        return read;
     }
 
     /** A committing read stored the offset of the last message of each section that returned messages. */

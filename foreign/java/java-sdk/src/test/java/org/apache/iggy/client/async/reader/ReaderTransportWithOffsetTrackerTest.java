@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.CommitPolicy;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
@@ -92,6 +94,40 @@ class ReaderTransportWithOffsetTrackerTest {
 
         assertThat(sent.reply()).isCancelled();
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
+    }
+
+    /**
+     * The transport keeps a lost read for abandonLost only if it saw the cancel, and the reader abandons one that it
+     * did not keep from the outcome. So the reader cancels the read of the transport and sees its outcome.
+     */
+    @Test
+    void shouldHandTheReadOfTheTransportToTheReader() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        Read sent = transport.nextRead();
+        assertThat(read).isSameAs(sent.reply());
+
+        sent.reply().completeExceptionally(new IggyOperationException(IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, 42));
+
+        assertThat(read.cancel(false)).isFalse();
+        assertThatThrownBy(() -> read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyOperationException.class);
+    }
+
+    /** A read that completed before the cancel keeps its sections and records them. */
+    @Test
+    void shouldRecordAReadThatCompletedBeforeItsCancel() throws Exception {
+        CompletableFuture<List<FetchedMessages>> read =
+                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
+        Read sent = transport.nextRead();
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        sent.reply().whenComplete((sections, error) -> cancelled.set(read.cancel(false)));
+
+        sent.answer(section(1, 4, 5));
+
+        assertThat(cancelled).isFalse();
+        assertThat(read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).hasSize(1);
+        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
