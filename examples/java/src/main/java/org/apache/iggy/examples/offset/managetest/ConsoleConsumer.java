@@ -49,6 +49,8 @@ final class ConsoleConsumer {
     private static final Duration WAIT = Duration.ofSeconds(3);
     private static final String HELP = """
               next [count]          take the next message, or count messages, waiting up to 3 s for each
+              loop <count> <ms>     take count messages, pausing ms milliseconds after each, as a slow handler
+              next_until_end        take messages until none arrives within 3 s
               commit                commit the last message taken (Manual, Auto)
               mark                  mark the last message taken as processed (Auto)
               store <p> <offset>    storeOffset: store a raw offset for partition p
@@ -123,6 +125,8 @@ final class ConsoleConsumer {
         switch (words[0]) {
             case "" -> {}
             case "next" -> next(words.length > 1 ? Integer.parseInt(words[1]) : 1);
+            case "loop" -> loop(Integer.parseInt(words[1]), Long.parseLong(words[2]));
+            case "next_until_end" -> nextUntilEnd();
             case "commit" -> {
                 iggyConsumer.commit(lastTaken().checkpoint()).get(WAIT.toSeconds(), TimeUnit.SECONDS);
                 System.out.println("  committed " + describe(lastTaken()));
@@ -153,18 +157,45 @@ final class ConsoleConsumer {
 
     private void next(int count) throws Exception {
         for (int taken = 0; taken < count; taken++) {
-            CompletableFuture<ReceivedMessage> message = iggyConsumer.next();
-            try {
-                last = message.get(WAIT.toSeconds(), TimeUnit.SECONDS);
-            } catch (TimeoutException nothingNew) {
-                // The consumer keeps a message that arrives after the cancel for the next call.
-                message.cancel(false);
-                System.out.println("  no message within " + WAIT.toSeconds() + " s");
+            if (!takeOne()) {
                 return;
             }
-            System.out.println(
-                    "  " + describe(last) + ": " + new String(last.message().payload(), StandardCharsets.UTF_8));
         }
+    }
+
+    private void loop(int count, long pauseMillis) throws Exception {
+        for (int taken = 0; taken < count; taken++) {
+            if (!takeOne()) {
+                return;
+            }
+            if (taken < count - 1) {
+                Thread.sleep(pauseMillis);
+            }
+        }
+    }
+
+    private void nextUntilEnd() throws Exception {
+        int taken = 0;
+        while (takeOne()) {
+            taken++;
+        }
+        System.out.println("  took " + taken + " message(s)");
+    }
+
+    /** Takes the next message and prints it, or says that none arrived within the wait. */
+    private boolean takeOne() throws Exception {
+        CompletableFuture<ReceivedMessage> message = iggyConsumer.next();
+        try {
+            last = message.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+        } catch (TimeoutException nothingNew) {
+            // The consumer keeps a message that arrives after the cancel for the next call.
+            message.cancel(false);
+            System.out.println("  no message within " + WAIT.toSeconds() + " s");
+            return false;
+        }
+        System.out.println(
+                "  " + describe(last) + ": " + new String(last.message().payload(), StandardCharsets.UTF_8));
+        return true;
     }
 
     private void status() throws Exception {
