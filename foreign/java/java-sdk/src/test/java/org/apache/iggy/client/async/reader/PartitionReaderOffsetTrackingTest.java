@@ -35,10 +35,12 @@ import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.util.AbstractList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
@@ -292,6 +294,33 @@ class PartitionReaderOffsetTrackingTest {
         }
     }
 
+    /**
+     * Under OnRead a batch reaches the user only after the reader recorded the offset that its read stored, also when
+     * the thread that completes the read is slow to record it.
+     */
+    @Test
+    void shouldRecordTheEndOfAReadBeforeItHandsTheBatchOverUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = standalone(transport, ON_READ, 1L);
+        try {
+            CountDownLatch handedOver = new CountDownLatch(1);
+            CompletableFuture<Optional<BigInteger>> storedAtHandOver = reader.next()
+                    .thenApply(batch -> {
+                        Optional<BigInteger> stored = reader.lastStoredOffset(1L);
+                        handedOver.countDown();
+                        return stored;
+                    });
+            Read read = transport.nextRead();
+
+            read.reply().complete(new SlowOnThread<>(List.of(section(1, 3, 4)), Thread.currentThread(), handedOver));
+
+            assertThat(storedAtHandOver.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .contains(BigInteger.valueOf(4));
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
     /** Under OnRead a seek stores the offset before its target, and a seek to offset 0 deletes the stored offset. */
     @Test
     void shouldTakeTheOffsetBeforeASeekTargetAsConsumedAndStoredAndForgetBothAtOffsetZeroUnderOnRead()
@@ -367,5 +396,40 @@ class PartitionReaderOffsetTrackingTest {
     private static void awaitConsumed(PartitionReader reader, long partition, long offset) throws Exception {
         assertThat(reader.lastConsumedOffset(partition).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .contains(BigInteger.valueOf(offset));
+    }
+
+    /**
+     * A list that, read on {@code slow}, first waits a moment for {@code released}. It lets the loop of the reader run
+     * ahead of whatever the completing thread does with the list.
+     */
+    private static final class SlowOnThread<T> extends AbstractList<T> {
+        private static final long WAIT_MILLIS = 200;
+
+        private final List<T> items;
+        private final Thread slow;
+        private final CountDownLatch released;
+
+        SlowOnThread(List<T> items, Thread slow, CountDownLatch released) {
+            this.items = items;
+            this.slow = slow;
+            this.released = released;
+        }
+
+        @Override
+        public T get(int index) {
+            if (Thread.currentThread() == slow) {
+                try {
+                    released.await(WAIT_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return items.get(index);
+        }
+
+        @Override
+        public int size() {
+            return items.size();
+        }
     }
 }

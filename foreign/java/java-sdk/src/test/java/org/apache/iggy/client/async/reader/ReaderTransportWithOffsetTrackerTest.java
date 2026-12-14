@@ -35,7 +35,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
@@ -56,17 +55,12 @@ class ReaderTransportWithOffsetTrackerTest {
 
     /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */
     @Test
-    void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() throws Exception {
-        CompletableFuture<List<FetchedMessages>> read =
-                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
-        transport
-                .nextRead()
-                .answer(
-                        section(1, 4, 5),
-                        FakeTransport.empty(2, 3),
-                        FakeTransport.refused(3, IggyErrorCode.INVALID_COMMAND.getCode()),
-                        FakeTransport.lost(4, 42));
-        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() {
+        tracker.recordRead(List.of(
+                section(1, 4, 5),
+                FakeTransport.empty(2, 3),
+                FakeTransport.refused(3, IggyErrorCode.INVALID_COMMAND.getCode()),
+                FakeTransport.lost(4, 42)));
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
         assertThat(tracker.getStoredOffset(2L)).isEmpty();
@@ -82,7 +76,7 @@ class ReaderTransportWithOffsetTrackerTest {
         CompletableFuture<List<FetchedMessages>> below =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 5, 6));
-        below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        tracker.recordRead(below.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(99));
         assertThat(transport.offsets).containsEntry(1L, 99L);
@@ -90,19 +84,9 @@ class ReaderTransportWithOffsetTrackerTest {
         CompletableFuture<List<FetchedMessages>> above =
                 tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
         transport.nextRead().answer(section(1, 100, 101));
-        above.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        tracker.recordRead(above.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
 
         assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(101));
-    }
-
-    @Test
-    void shouldRecordNothingForAReadWithoutACommit() throws Exception {
-        CompletableFuture<List<FetchedMessages>> read =
-                tracker.read(FROM_ZERO, 10, false, DeferredPollOptions.defaults());
-        transport.nextRead().answer(section(1, 4, 5));
-        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-        assertThat(tracker.getStoredOffset(1L)).isEmpty();
     }
 
     @Test
@@ -133,22 +117,6 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(read.cancel(false)).isFalse();
         assertThatThrownBy(() -> read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyOperationException.class);
-    }
-
-    /** A read that completed before the cancel keeps its sections and records them. */
-    @Test
-    void shouldRecordAReadThatCompletedBeforeItsCancel() throws Exception {
-        CompletableFuture<List<FetchedMessages>> read =
-                tracker.read(FROM_ZERO, 10, true, DeferredPollOptions.defaults());
-        Read sent = transport.nextRead();
-        AtomicBoolean cancelled = new AtomicBoolean(true);
-        sent.reply().whenComplete((sections, error) -> cancelled.set(read.cancel(false)));
-
-        sent.answer(section(1, 4, 5));
-
-        assertThat(cancelled).isFalse();
-        assertThat(read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).hasSize(1);
-        assertThat(tracker.getStoredOffset(1L)).contains(BigInteger.valueOf(5));
     }
 
     @Test
