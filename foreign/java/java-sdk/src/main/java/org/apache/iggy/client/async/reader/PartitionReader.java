@@ -1238,13 +1238,19 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        sent.whenCompleteAsync(
+        // The reply reaches the loop only through this stage, so lastStoredOffset covers each batch handed over and a
+        // later seek records over it. A cancel goes to sent, so the transport still sees it.
+        CompletableFuture<List<FetchedMessages>> recorded = sent.thenApply(sections -> {
+            transport.recordRead(sections);
+            return sections;
+        });
+        recorded.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);
                     release(prepared.keySet(), sections, error);
                 },
                 loop);
-        return sent;
+        return recorded;
     }
 
     /**
