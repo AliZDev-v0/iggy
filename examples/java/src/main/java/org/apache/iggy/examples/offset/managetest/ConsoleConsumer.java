@@ -169,7 +169,9 @@ final class ConsoleConsumer {
                 return;
             }
             if (taken < count - 1) {
-                Thread.sleep(pauseMillis);
+                if (pauseMillis > 0) {
+                    Thread.sleep(pauseMillis);
+                }
             }
         }
     }
