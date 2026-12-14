@@ -157,8 +157,6 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
-    // The transport of the offset writes. It records each store and delete that succeeds, and the last message handed
-    // over, of each partition.
     private final ReaderTransportWithOffsetTracker transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
@@ -269,10 +267,7 @@ public final class PartitionReader implements AutoCloseable {
         return waitForBatch(Function.identity(), false);
     }
 
-    /**
-     * Records one message that an {@link IggyConsumer} handed over as consumed, and as delivered unless an earlier
-     * assignment read it.
-     */
+    /** Records a message that {@code generation} read and a consumer handed over, unless an earlier assignment read it. */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint, long generation) {
         return call(() -> {
             transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
@@ -413,27 +408,14 @@ public final class PartitionReader implements AutoCloseable {
         return partitionIds;
     }
 
-    /**
-     * The offset of the last message that this reader handed over from {@code partitionId}, by {@link #next()} or an
-     * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it, except
-     * under {@code OnRead}: a seek that stores the offset before its target makes it that offset, as the close keeps
-     * it, and a seek to offset 0 empties it.
-     *
-     * <p>The reader records a handed over message on its loop, so the answer runs there too: it sees every message
-     * handed over before the call, also by a callback on the future that carried the message.
-     */
+    /** The offset of the last message handed over from {@code partitionId}, or empty before the first. */
     public CompletableFuture<Optional<BigInteger>> lastConsumedOffset(long partitionId) {
-        // A closed reader records nothing more, and the close keeps the last consumed offset readable.
+        // A closed reader rejects calls but keeps the offset readable.
         return call(() -> transport.getConsumedOffset(partitionId))
                 .exceptionally(closedReader -> transport.getConsumedOffset(partitionId));
     }
 
-    /**
-     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a
-     * seek or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of
-     * each read, which the server stored with the read, so it can be ahead of the batches handed over. A store by
-     * another member or session does not change it.
-     */
+    /** The offset this reader last stored for {@code partitionId}, or empty before the first store. */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {
         return transport.getStoredOffset(partitionId);
     }
@@ -814,8 +796,7 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * Starts a new generation of the partition at {@code target}, without its queued batches and late replies. Under
-     * {@code OnRead} the writes of the seek moved the stored offset before an offset target, so the caller must have
-     * written it, since the offset tracker records it as stored.
+     * {@code OnRead} the writes of the seek moved the stored offset before an offset target.
      */
     private void move(Partition partition, PollingStrategy target) {
         seekGenerations.put(partition.id, ++lastGeneration);
@@ -1188,8 +1169,7 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        // The reply reaches the loop only through this stage, so lastStoredOffset covers each batch handed over and a
-        // later seek records over it. A cancel goes to sent, so the transport still sees it.
+        // Record the read before the loop takes the reply, so a later seek overwrites it.
         CompletableFuture<List<FetchedMessages>> recorded = sent.thenApply(sections -> {
             transport.recordRead(sections);
             return sections;

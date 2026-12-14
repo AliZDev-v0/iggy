@@ -44,9 +44,8 @@ import static org.apache.iggy.client.async.reader.PartitionReaderTest.offsets;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.standalone;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** The last consumed offset that the caller reads once the reader or the consumer hands a message over. */
+/** The last consumed offset that the reader and the consumer report. */
 class PartitionReaderConsumedOffsetTest {
-    /** A callback on the future of {@code next()} reads the end of the batch that the future carries. */
     @Test
     void shouldReportTheBatchAsConsumedOnceTheFutureOfNextCompletes() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -68,7 +67,6 @@ class PartitionReaderConsumedOffsetTest {
         }
     }
 
-    /** The handler of {@code consume} reads the offset of the message that it runs on. */
     @Test
     void shouldReportEachMessageAsConsumedOnceTheConsumerHandsItOver() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -92,7 +90,6 @@ class PartitionReaderConsumedOffsetTest {
         assertThat(seen).containsExactly(consumed(0), consumed(1), consumed(2), consumed(3), consumed(4));
     }
 
-    /** Under OnRead a partition that left hands its queued batch over, so that batch is the last one it consumed. */
     @Test
     void shouldReportAQueuedBatchOfAPartitionThatLeftAsConsumedUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(true);
@@ -117,7 +114,6 @@ class PartitionReaderConsumedOffsetTest {
         }
     }
 
-    /** A queued batch of a partition that left and came back is handed over, so it is the last one consumed. */
     @Test
     void shouldReportABatchOfAPartitionThatCameBackAsConsumedUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(true);
@@ -145,7 +141,6 @@ class PartitionReaderConsumedOffsetTest {
         }
     }
 
-    /** Under Manual the consumer drops the held messages of a partition that left, so none of them counts as consumed. */
     @Test
     void shouldNotReportADroppedHeldMessageOfAPartitionThatLeftAsConsumedUnderManual() throws Exception {
         FakeTransport transport = new FakeTransport(true);

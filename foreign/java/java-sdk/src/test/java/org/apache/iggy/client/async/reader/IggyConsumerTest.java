@@ -126,7 +126,6 @@ class IggyConsumerTest {
                 .hasCauseInstanceOf(IggyClientException.class);
     }
 
-    /** Under OnRead the read stored its whole batch, while the consumer hands over and records one message at a time. */
     @Test
     void shouldRecordEachMessageHandedOverAsConsumedWhileTheReadStoredTheWholeBatchUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);

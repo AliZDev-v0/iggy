@@ -37,13 +37,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
-/**
- * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
- * succeeds, before the future of the request completes. A committing read hands over the future of the transport
- * itself, so the reader records its end with {@link #recordRead} before it takes in the reply. It also holds the offset
- * of the last message that the reader handed over from each partition. Any thread reads both, so each is set before
- * the future that reveals it completes.
- */
+/** A {@link ReaderTransport} that tracks the last stored and last consumed offset of each partition. */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
     private final ConcurrentMap<Long, BigInteger> storedOffsets = new ConcurrentHashMap<>();
@@ -56,10 +50,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         this.commitPolicy = commitPolicy;
     }
 
-    /**
-     * The offset of the last store or committing read of {@code partitionId} that succeeded, or empty before one or
-     * after a delete.
-     */
+    /** The last offset stored for {@code partitionId}, or empty before a store or after a delete. */
     Optional<BigInteger> getStoredOffset(long partitionId) {
         return Optional.ofNullable(storedOffsets.get(partitionId));
     }
@@ -69,12 +60,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return Optional.ofNullable(consumedOffsets.get(partitionId));
     }
 
-    /**
-     * Records a seek under {@code OnRead} that moved its partition to {@code target}. A seek above offset 0 stored the
-     * offset before it, which the close keeps as the last consumed message, and which is recorded as stored. At offset
-     * 0 the server holds no offset any more, and nothing of the new position is consumed. Under another policy, or for
-     * a target other than an offset, the seek wrote nothing, so nothing is recorded.
-     */
+    /** Records an {@code OnRead} seek to an offset, which stored the offset before it, or deleted it at 0. */
     void recordMove(long partitionId, PollingStrategy target) {
         if (!(commitPolicy instanceof CommitPolicy.OnRead) || target.kind() != PollingKind.Offset) {
             return;
@@ -120,15 +106,12 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         return transport.read(targets, count, commit, options);
     }
 
-    /** Records the {@code sections} of a committing read that succeeded. */
+    /** Records the end of each section of a committing read that succeeded. */
     void recordRead(List<FetchedMessages> sections) {
         sections.forEach(this::recordSection);
     }
 
-    /**
-     * A committing read stored the offset of the last message of each section that returned messages, unless the
-     * server held a higher one: it never moves the offset back for a read, as one from an explicit offset could.
-     */
+    /** The server never moves the offset back for a committing read, so keep the higher one. */
     private void recordSection(FetchedMessages section) {
         if (section.status() == FetchedMessages.STATUS_OK
                 && section.count() > 0

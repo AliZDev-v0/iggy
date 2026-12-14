@@ -68,10 +68,6 @@ class PartitionReaderOffsetTrackingTest {
         }
     }
 
-    /**
-     * Under OnRead a batch reaches the user only after the reader recorded the offset that its read stored, also when
-     * the thread that completes the read is slow to record it.
-     */
     @Test
     void shouldRecordTheEndOfAReadBeforeItHandsTheBatchOverUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false);
@@ -95,7 +91,6 @@ class PartitionReaderOffsetTrackingTest {
         }
     }
 
-    /** Under OnRead a seek stores the offset before its target, and a seek to offset 0 deletes the stored offset. */
     @Test
     void shouldTakeTheOffsetBeforeASeekTargetAsConsumedAndStoredAndForgetBothAtOffsetZeroUnderOnRead()
             throws Exception {
@@ -141,7 +136,6 @@ class PartitionReaderOffsetTrackingTest {
         }
     }
 
-    /** Under OnRead the close moves the stored offset back to the last batch handed over, and reports that store. */
     @Test
     void shouldReportTheStoreOfTheCloseThatMovesTheOffsetBackUnderOnRead() throws Exception {
         FakeTransport transport = new FakeTransport(false).groupedBy(partitions -> List.of(List.of(1L), List.of(2L)));
@@ -172,10 +166,7 @@ class PartitionReaderOffsetTrackingTest {
                 .contains(BigInteger.valueOf(offset));
     }
 
-    /**
-     * A list that, read on {@code slow}, first waits a moment for {@code released}. It lets the loop of the reader run
-     * ahead of whatever the completing thread does with the list.
-     */
+    /** A list that stalls reads on {@code slow}, so the reader loop runs ahead of the completing thread. */
     private static final class SlowOnThread<T> extends AbstractList<T> {
         private static final long WAIT_MILLIS = 200;
 

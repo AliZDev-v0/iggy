@@ -53,7 +53,6 @@ class ReaderTransportWithOffsetTrackerTest {
     private final ReaderTransportWithOffsetTracker tracker =
             new ReaderTransportWithOffsetTracker(transport, CommitPolicy.onRead());
 
-    /** A refused section, an empty one and one whose outcome stayed unknown stored nothing. */
     @Test
     void shouldRecordTheEndOfACommittingReadOnlyForASectionWithMessages() {
         tracker.recordRead(List.of(
@@ -68,7 +67,6 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(4L)).isEmpty();
     }
 
-    /** The server keeps a higher stored offset over the end of a committing read from an explicit offset. */
     @Test
     void shouldKeepAHigherStoredOffsetOverTheEndOfACommittingReadBelowIt() throws Exception {
         tracker.store(1L, BigInteger.valueOf(99), FakeTransport.CONTEXT).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -101,10 +99,7 @@ class ReaderTransportWithOffsetTrackerTest {
         assertThat(tracker.getStoredOffset(1L)).isEmpty();
     }
 
-    /**
-     * The transport keeps a lost read for abandonLost only if it saw the cancel, and the reader abandons one that it
-     * did not keep from the outcome. So the reader cancels the read of the transport and sees its outcome.
-     */
+    /** The reader must cancel the transport's own read, so abandonLost sees the cancel. */
     @Test
     void shouldHandTheReadOfTheTransportToTheReader() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =
