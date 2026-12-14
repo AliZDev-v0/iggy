@@ -1963,7 +1963,7 @@ class PartitionReaderTest {
         return IggyServerException.fromTcpResponse(code.getCode(), new byte[0]);
     }
 
-    private static void assertInvalidCommand(CompletableFuture<?> call) {
+    static void assertInvalidCommand(CompletableFuture<?> call) {
         assertThatThrownBy(() -> call.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyValidationException.class)
                 .satisfies(error -> assertThat(((IggyValidationException) error.getCause()).getErrorCode())

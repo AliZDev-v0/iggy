@@ -22,6 +22,7 @@ package org.apache.iggy.client.blocking.http;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.system.CacheMetricsKey;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.EnumNamingStrategies;
@@ -44,6 +45,7 @@ final class ObjectMapperFactory {
             .withConfigOverride(
                     List.class, list -> list.setNullHandling(JsonSetter.Value.forValueNulls(Nulls.AS_EMPTY)))
             .addMixIn(Message.class, MessageMixin.class)
+            .addMixIn(PolledMessages.class, PolledMessagesMixin.class)
             .addMixIn(CacheMetricsKey.class, CacheMetricsKeyMixin.class)
             .build();
 

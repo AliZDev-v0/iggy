@@ -33,9 +33,27 @@ import java.util.Optional;
  * @param count         the number of messages
  * @param messages      the messages in offset order
  * @param context       the history of the partition that the messages came from
+ * @param stamp         the reader and the generation that delivered the batch, copied into each checkpoint of it, or
+ *                      null outside the SDK reader. Internal to the SDK reader.
  */
 public record PolledMessages(
-        Long partitionId, BigInteger currentOffset, Long count, List<Message> messages, PartitionContext context) {
+        Long partitionId,
+        BigInteger currentOffset,
+        Long count,
+        List<Message> messages,
+        PartitionContext context,
+        ReaderStamp stamp) {
+
+    /** A batch that no reader delivered, so it has no stamp. */
+    public PolledMessages(
+            Long partitionId, BigInteger currentOffset, Long count, List<Message> messages, PartitionContext context) {
+        this(partitionId, currentOffset, count, messages, context, null);
+    }
+
+    /** This batch, delivered by the reader of {@code stamp}. Internal to the SDK reader. */
+    public PolledMessages withStamp(ReaderStamp stamp) {
+        return new PolledMessages(partitionId, currentOffset, count, messages, context, stamp);
+    }
 
     /** The position after the last message, or empty for an empty batch. */
     public Optional<Checkpoint> checkpoint() {
@@ -48,7 +66,7 @@ public record PolledMessages(
             return Optional.empty();
         }
         return Optional.of(
-                new Checkpoint(partitionId, messages.get(index).header().offset(), context));
+                new Checkpoint(partitionId, messages.get(index).header().offset(), context, stamp));
     }
 
     /**

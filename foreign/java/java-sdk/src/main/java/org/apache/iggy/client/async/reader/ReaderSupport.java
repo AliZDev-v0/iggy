@@ -397,8 +397,19 @@ final class ReaderSupport {
         if (delivered == null || beforeLoss(partition, delivered)) {
             return false;
         }
-        return (partition.committed == null || partition.committed.compareTo(delivered.offset()) < 0)
+        return !covers(partition.committed, delivered)
                 && (partition.stored == null || partition.stored.offset().compareTo(delivered.offset()) < 0);
+    }
+
+    /**
+     * Whether the commit record {@code committed} covers {@code checkpoint}: the same reader and generation delivered
+     * both in one history, and {@code checkpoint} is at or below it.
+     */
+    static boolean covers(Checkpoint committed, Checkpoint checkpoint) {
+        return committed != null
+                && committed.stamp().equals(checkpoint.stamp())
+                && sameIncarnationAndOwner(committed.context(), checkpoint.context())
+                && checkpoint.offset().compareTo(committed.offset()) <= 0;
     }
 
     /** Whether the counted position of {@code partition} is ahead of its last store, and its owner can store it. */

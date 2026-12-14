@@ -57,7 +57,8 @@ final class Partition {
     BigInteger baseline;
     BigInteger firstDelivered;
     Checkpoint delivered;
-    BigInteger committed;
+    // The last commit that the server stored. A raw store clears it, and a seek drops it.
+    Checkpoint committed;
     // Under OnRead, the start of the messages that a lost read stored, and the batch read after them.
     BigInteger gapFrom;
     BigInteger gapEnd;
@@ -83,8 +84,6 @@ final class Partition {
     boolean misrouted;
     Checkpoint counted;
     Checkpoint stored;
-    // The raw stores sent, so a commit or a counted store that went before one does not record its offset after it.
-    long rawStores;
     // The last offset delivered when the membership was lost. No owner can store up to it after the partition left.
     BigInteger deliveredAtLoss;
     long sinceStore;

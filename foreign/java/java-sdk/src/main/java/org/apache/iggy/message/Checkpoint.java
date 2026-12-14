@@ -23,6 +23,7 @@ import org.apache.iggy.partition.PartitionContext;
 
 import java.math.BigInteger;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * The position after one delivered message: its partition, its offset and the history of the partition it came from.
@@ -33,11 +34,13 @@ public final class Checkpoint {
     private final long partitionId;
     private final BigInteger offset;
     private final PartitionContext context;
+    private final ReaderStamp stamp;
 
-    Checkpoint(long partitionId, BigInteger offset, PartitionContext context) {
+    Checkpoint(long partitionId, BigInteger offset, PartitionContext context, ReaderStamp stamp) {
         this.partitionId = partitionId;
         this.offset = Objects.requireNonNull(offset, "offset");
         this.context = Objects.requireNonNull(context, "context");
+        this.stamp = stamp;
     }
 
     public long partitionId() {
@@ -54,6 +57,11 @@ public final class Checkpoint {
         return context;
     }
 
+    /** The reader and the generation that delivered the message, or empty outside the SDK reader. Internal. */
+    public Optional<ReaderStamp> stamp() {
+        return Optional.ofNullable(stamp);
+    }
+
     /** The continuation after this message, bound to its partition. */
     public PollingStrategy next() {
         return PollingStrategy.continuation(partitionId, offset.add(BigInteger.ONE), context);
@@ -64,16 +72,18 @@ public final class Checkpoint {
         return other instanceof Checkpoint checkpoint
                 && partitionId == checkpoint.partitionId
                 && offset.equals(checkpoint.offset)
-                && context.equals(checkpoint.context);
+                && context.equals(checkpoint.context)
+                && Objects.equals(stamp, checkpoint.stamp);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(partitionId, offset, context);
+        return Objects.hash(partitionId, offset, context, stamp);
     }
 
     @Override
     public String toString() {
-        return "Checkpoint[partitionId=" + partitionId + ", offset=" + offset + ", context=" + context + "]";
+        return "Checkpoint[partitionId=" + partitionId + ", offset=" + offset + ", context=" + context + ", stamp="
+                + stamp + "]";
     }
 }

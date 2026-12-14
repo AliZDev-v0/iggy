@@ -35,6 +35,7 @@ import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
+import org.apache.iggy.message.ReaderStamp;
 import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.slf4j.Logger;
@@ -73,6 +74,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.checkPoll;
 import static org.apache.iggy.client.async.reader.ReaderSupport.closedError;
 import static org.apache.iggy.client.async.reader.ReaderSupport.complete;
 import static org.apache.iggy.client.async.reader.ReaderSupport.completeSeek;
+import static org.apache.iggy.client.async.reader.ReaderSupport.covers;
 import static org.apache.iggy.client.async.reader.ReaderSupport.due;
 import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
 import static org.apache.iggy.client.async.reader.ReaderSupport.failSeeks;
@@ -204,6 +206,8 @@ public final class PartitionReader implements AutoCloseable {
     // The start joins before the first sync.
     private boolean joinedSinceSync = true;
     private long lastGeneration;
+    // Stamped on each batch handed over, so a commit or a mark refuses a checkpoint of another reader.
+    private final long readerId;
     private Uncounted uncounted;
     private CompletableFuture<Void> flushing;
     private boolean flushAgain;
@@ -229,8 +233,10 @@ public final class PartitionReader implements AutoCloseable {
         this.retryIntervalNanos = retryInterval.toNanos();
         this.onRead = options.commitsOnRead();
         this.autoCommit = options.autoCommit();
+        long reader = READERS.incrementAndGet();
+        this.readerId = reader;
         this.loop = new ScheduledThreadPoolExecutor(1, runnable -> {
-            Thread thread = new Thread(runnable, "iggy-partition-reader-" + READERS.incrementAndGet());
+            Thread thread = new Thread(runnable, "iggy-partition-reader-" + reader);
             thread.setDaemon(true);
             return thread;
         });
@@ -284,8 +290,9 @@ public final class PartitionReader implements AutoCloseable {
      * policy stores the latest counted position of the partition. With {@link CommitAfter#MARKED} only marks count,
      * so batches processed concurrently count once they are done. After its partition left, a mark is stored at once.
      *
-     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} without {@code Auto}, and for a
-     *         checkpoint that this reader did not deliver in the current generation of its partition
+     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} without {@code Auto}, for a checkpoint
+     *         that another reader delivered, and for one that this reader did not deliver in the current generation
+     *         of its partition
      */
     public CompletableFuture<Void> mark(Checkpoint checkpoint) {
         return call(() -> {
@@ -307,8 +314,9 @@ public final class PartitionReader implements AutoCloseable {
      * cancels the returned future or {@link #closeAsync()} starts. Then the refusal stands: the commit fails with it
      * and sends no further store.
      *
-     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} under {@code OnRead}, and for a
-     *         partition that this reader does not read, or with the error of the store
+     * @return a future that fails with {@link IggyErrorCode#INVALID_COMMAND} under {@code OnRead}, for a checkpoint
+     *         that another reader delivered, and for a partition that this reader does not read, or with the error of
+     *         the store
      */
     public CompletableFuture<Void> commit(Checkpoint checkpoint) {
         CompletableFuture<Void> result = new CompletableFuture<>();
@@ -317,21 +325,20 @@ public final class PartitionReader implements AutoCloseable {
                     if (onRead) {
                         throw invalid("The server stores the offsets of a reader with OnRead");
                     }
+                    ReaderStamp stamp = ownStamp(checkpoint);
                     Partition partition = assignedOrLeft(checkpoint.partitionId());
                     if (partition == null) {
                         throw invalid("This reader does not read partition " + checkpoint.partitionId());
                     }
-                    if (!partition.delivered(checkpoint)
-                            || (partition.committed != null
-                                    && checkpoint.offset().compareTo(partition.committed) <= 0)) {
+                    if (stamp.generation() != partition.generation
+                            || !partition.delivered(checkpoint)
+                            || covers(partition.committed, checkpoint)) {
                         return CompletableFuture.completedFuture(null);
                     }
-                    long generation = partition.generation;
-                    long rawStores = partition.rawStores;
                     PartitionContext context = storeContext(partition, checkpoint);
                     return owned(partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                             .exceptionallyCompose(error -> releaseUnknown(transport, error))
-                            .thenRun(() -> run(() -> recordCommit(checkpoint, generation, rawStores)));
+                            .thenRun(() -> run(() -> recordCommit(checkpoint)));
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -367,12 +374,9 @@ public final class PartitionReader implements AutoCloseable {
                         throw invalid("This reader does not read partition " + partitionId);
                     }
                     PartitionContext context = writeContext(partition, partition.context);
-                    // Cleared once sent, as a commit or a close queued behind the reply would see them otherwise.
-                    partition.rawStores++;
-                    partition.committed = null;
-                    partition.stored = null;
                     return owned(partition, offset, context, ReaderTransport::store, retries)
-                            .exceptionallyCompose(error -> releaseUnknown(transport, error));
+                            .exceptionallyCompose(error -> releaseUnknown(transport, error))
+                            .thenRun(() -> run(() -> recordRawStore(partition)));
                 })
                 .thenCompose(store -> store)
                 .whenComplete((ignored, error) -> complete(result, error));
@@ -1784,16 +1788,17 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            if (!waiter.complete(entry.batch)) {
+            PolledMessages batch = entry.batch.withStamp(new ReaderStamp(readerId, entry.generation));
+            if (!waiter.complete(batch)) {
                 queue.addFirst(entry);
                 continue;
             }
             if (waiting.delivers) {
-                Checkpoint last = entry.batch.checkpoint().orElseThrow();
+                Checkpoint last = batch.checkpoint().orElseThrow();
                 transport.recordConsumed(last.partitionId(), last.offset());
                 Partition partition = partitions.get(entry.partition);
                 if (partition != null && entry.generation == partition.generation) {
-                    delivered(partition, entry.batch);
+                    delivered(partition, batch);
                 }
             }
         }
@@ -1913,7 +1918,6 @@ public final class PartitionReader implements AutoCloseable {
             long sinceStore = Optional.ofNullable(partitions.get(store.partition.id))
                     .map(partition -> partition.sinceStore)
                     .orElse(0L);
-            long rawStores = store.partition.rawStores;
             chain = chain.thenCompose(ignored -> owned(
                             store.partition, checkpoint.offset(), context, ReaderTransport::store, retries)
                     .exceptionallyCompose(error -> releaseUnknown(transport, error))
@@ -1927,7 +1931,7 @@ public final class PartitionReader implements AutoCloseable {
                                     failures.add(unwrap(error));
                                     return null;
                                 }
-                                recordCounted(store.partition, checkpoint, sinceStore, rawStores);
+                                recordCounted(store.partition, checkpoint, sinceStore);
                                 return null;
                             },
                             loop));
@@ -1935,13 +1939,11 @@ public final class PartitionReader implements AutoCloseable {
         return chain.thenCompose(ignored -> outcome(failures.isEmpty() ? null : failures.get(0)));
     }
 
-    private void recordCounted(Partition partition, Checkpoint checkpoint, long sinceStore, long rawStores) {
+    private void recordCounted(Partition partition, Checkpoint checkpoint, long sinceStore) {
         if (assignedOrLeft(partition.id) != partition || !partition.delivered(checkpoint)) {
             return;
         }
-        if (partition.rawStores == rawStores) {
-            partition.stored = checkpoint;
-        }
+        partition.stored = checkpoint;
         partition.sinceStore = Math.max(0, partition.sinceStore - sinceStore);
         settle(left, partition);
     }
@@ -2002,18 +2004,30 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
-    private void recordCommit(Checkpoint checkpoint, long generation, long rawStores) {
+    private void recordCommit(Checkpoint checkpoint) {
         Partition partition = assignedOrLeft(checkpoint.partitionId());
-        if (partition != null
-                && partition.generation == generation
-                && partition.rawStores == rawStores
-                && (partition.committed == null || checkpoint.offset().compareTo(partition.committed) > 0)) {
-            partition.committed = checkpoint.offset();
+        if (partition != null) {
+            partition.committed = checkpoint;
             settle(left, partition);
         }
     }
 
+    /** A raw store proves no commit in any generation, so a later commit of the same position still sends. */
+    private void recordRawStore(Partition partition) {
+        partition.committed = null;
+        partition.stored = null;
+    }
+
+    /** The stamp of a checkpoint that this reader delivered. */
+    private ReaderStamp ownStamp(Checkpoint checkpoint) {
+        return checkpoint
+                .stamp()
+                .filter(stamp -> stamp.reader() == readerId)
+                .orElseThrow(() -> invalid("This reader did not deliver " + checkpoint));
+    }
+
     private Partition delivering(Checkpoint checkpoint) {
+        ownStamp(checkpoint);
         Partition partition = assignedOrLeft(checkpoint.partitionId());
         if (partition == null || !partition.delivered(checkpoint)) {
             throw invalid("This reader did not deliver " + checkpoint + " in the current generation of its partition");
