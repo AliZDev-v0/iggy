@@ -126,6 +126,26 @@ class IggyConsumerTest {
                 .hasCauseInstanceOf(IggyClientException.class);
     }
 
+    /** Under OnRead the read stored its whole batch, while the consumer hands over and records one message at a time. */
+    @Test
+    void shouldRecordEachMessageHandedOverAsConsumedWhileTheReadStoredTheWholeBatchUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        CompletableFuture<ReceivedMessage> first = consumer.next();
+        transport.nextRead().answer(section(1, 0, 1, 2, 3));
+        offset(first);
+
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ZERO);
+        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
+
+        offset(consumer.next());
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ONE);
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(consumer.lastConsumedOffset(1L).join()).contains(BigInteger.ONE);
+        assertThat(consumer.lastStoredOffset(1L)).contains(BigInteger.ONE);
+    }
+
     @Test
     void shouldKeepTheMessageWhenNextIsCancelledBeforeTheReadCompletes() throws Exception {
         FakeTransport transport = new FakeTransport(false);

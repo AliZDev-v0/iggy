@@ -25,6 +25,7 @@ import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -99,6 +100,21 @@ class PartitionReaderTest {
         access.refuseTransiently(ownerRead);
 
         assertThat(access.readsNothingForTwoRetryIntervals()).isTrue();
+    }
+
+    @Test
+    void shouldReportTheLastConsumedAndStoredOffset() throws Exception {
+        var access = PartitionReaderTestAccess.standalone(PollOptions.waitFor(Duration.ofSeconds(1)), 1L);
+        try (PartitionReader reader = PartitionReader.of(access.reader())) {
+            assertThat(reader.lastConsumedOffset(1L)).isEmpty();
+            access.answer(access.nextRead(), 1L, 3L, 4L);
+            var batch = reader.next(TIMEOUT).orElseThrow();
+
+            reader.commit(batch.checkpoint().orElseThrow());
+
+            assertThat(reader.lastConsumedOffset(1L)).contains(BigInteger.valueOf(4));
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(4));
+        }
     }
 
     @Test

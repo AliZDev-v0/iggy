@@ -157,7 +157,9 @@ public final class PartitionReader implements AutoCloseable {
     // A join moves ownership only after the partition logs persist the new owner, a few milliseconds later.
     private static final Duration ASSIGNMENT_SETTLE_PAUSE = Duration.ofMillis(10);
 
-    private final ReaderTransport transport;
+    // The transport of the offset writes. It records each store and delete that succeeds, and the last message handed
+    // over, of each partition.
+    private final ReaderTransportWithOffsetTracker transport;
     private final List<Long> standalonePartitions;
     private final PollingStrategy start;
     private final PollOptions options;
@@ -227,7 +229,7 @@ public final class PartitionReader implements AutoCloseable {
             PollOptions options,
             int slots,
             Duration retryInterval) {
-        this.transport = transport;
+        this.transport = new ReaderTransportWithOffsetTracker(transport, options.commit());
         this.standalonePartitions = standalonePartitions;
         this.start = start;
         this.options = options;
@@ -267,9 +269,13 @@ public final class PartitionReader implements AutoCloseable {
         return waitForBatch(Function.identity(), false);
     }
 
-    /** Records a message that {@code generation} read and a consumer handed over, unless an earlier assignment read it. */
+    /**
+     * Records one message that an {@link IggyConsumer} handed over as consumed, and as delivered unless an earlier
+     * assignment read it.
+     */
     CompletableFuture<Void> deliverMessage(Checkpoint checkpoint, long generation) {
         return call(() -> {
+            transport.recordConsumed(checkpoint.partitionId(), checkpoint.offset());
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
                 partition.deliver(checkpoint.offset(), checkpoint, generation);
@@ -405,6 +411,31 @@ public final class PartitionReader implements AutoCloseable {
      */
     public List<Long> partitions() {
         return partitionIds;
+    }
+
+    /**
+     * The offset of the last message that this reader handed over from {@code partitionId}, by {@link #next()} or an
+     * {@link IggyConsumer}, or empty before the first. It can be ahead of the stored offset. A seek keeps it, except
+     * under {@code OnRead}: a seek that stores the offset before its target makes it that offset, as the close keeps
+     * it, and a seek to offset 0 empties it.
+     *
+     * <p>The reader records a handed over message on its loop, so the answer runs there too: it sees every message
+     * handed over before the call, also by a callback on the future that carried the message.
+     */
+    public CompletableFuture<Optional<BigInteger>> lastConsumedOffset(long partitionId) {
+        // A closed reader records nothing more, and the close keeps the last consumed offset readable.
+        return call(() -> transport.getConsumedOffset(partitionId))
+                .exceptionally(closedReader -> transport.getConsumedOffset(partitionId));
+    }
+
+    /**
+     * The offset that this reader last stored for {@code partitionId}, by a {@link #commit}, an automatic store, a
+     * seek or the close, or empty before the first. A delete empties it. Under {@code OnRead} it is also the end of
+     * each read, which the server stored with the read, so it can be ahead of the batches handed over. A store by
+     * another member or session does not change it.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return transport.getStoredOffset(partitionId);
     }
 
     /**
@@ -783,7 +814,8 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * Starts a new generation of the partition at {@code target}, without its queued batches and late replies. Under
-     * {@code OnRead} the writes of the seek moved the stored offset before an offset target.
+     * {@code OnRead} the writes of the seek moved the stored offset before an offset target, so the caller must have
+     * written it, since the offset tracker records it as stored.
      */
     private void move(Partition partition, PollingStrategy target) {
         seekGenerations.put(partition.id, ++lastGeneration);
@@ -816,6 +848,7 @@ public final class PartitionReader implements AutoCloseable {
                 partition.position = PollingStrategy.next();
             }
         }
+        transport.recordMove(partition.id, target);
     }
 
     private void endSeek(Partition partition, Seek seek, Throwable error) {
@@ -1155,13 +1188,19 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        sent.whenCompleteAsync(
+        // The reply reaches the loop only through this stage, so lastStoredOffset covers each batch handed over and a
+        // later seek records over it. A cancel goes to sent, so the transport still sees it.
+        CompletableFuture<List<FetchedMessages>> recorded = sent.thenApply(sections -> {
+            transport.recordRead(sections);
+            return sections;
+        });
+        recorded.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);
                     release(prepared.keySet(), sections, error);
                 },
                 loop);
-        return sent;
+        return recorded;
     }
 
     /**
@@ -1711,9 +1750,13 @@ public final class PartitionReader implements AutoCloseable {
                 queue.addFirst(entry);
                 continue;
             }
-            Partition partition = partitions.get(entry.partition);
-            if (waiting.delivers && partition != null && entry.generation == partition.generation) {
-                delivered(partition, entry.batch);
+            if (waiting.delivers) {
+                Checkpoint last = entry.batch.checkpoint().orElseThrow();
+                transport.recordConsumed(last.partitionId(), last.offset());
+                Partition partition = partitions.get(entry.partition);
+                if (partition != null && entry.generation == partition.generation) {
+                    delivered(partition, entry.batch);
+                }
             }
         }
         if (onRead && !waiters.isEmpty() && queue.isEmpty()) {
