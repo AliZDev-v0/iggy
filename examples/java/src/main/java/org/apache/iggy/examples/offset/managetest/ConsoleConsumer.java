@@ -75,6 +75,19 @@ final class ConsoleConsumer {
         this.iggyConsumer = iggyConsumer;
     }
 
+    public static void main(String[] args) throws Exception {
+        String policyName = args.length > 0 ? args[0] : "manual";
+        boolean group = args.length > 1 && args[1].equals("group");
+        CommitPolicy policy = switch (policyName) {
+            case "manual" -> CommitPolicy.manual();
+            case "auto" -> CommitPolicy.auto();
+            case "onread" -> CommitPolicy.onRead();
+            default ->
+                throw new IllegalArgumentException("The policy must be manual, auto or onread, not " + policyName);
+        };
+        run(policyName + (group ? "-group" : "-consumer"), policy, group);
+    }
+
     /** Runs a consumer named {@code name}, a member of the group of that name when {@code group} holds. */
     static void run(String name, CommitPolicy policy, boolean group) throws Exception {
         AsyncIggyTcpClient client = ManageTest.connect();
