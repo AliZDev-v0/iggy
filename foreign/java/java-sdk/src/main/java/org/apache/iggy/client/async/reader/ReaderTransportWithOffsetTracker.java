@@ -38,9 +38,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
- * A {@link ReaderTransport} that records the offset of each store that succeeds, and of the last message of each
- * committing read that succeeds, and forgets it at each delete that succeeds, before the future of the request
- * completes. It also holds the offset of the last message that the reader handed over from each partition. Any thread reads both, so each is set before the future that reveals it completes.
+ * A {@link ReaderTransport} that records the offset of each store that succeeds, and forgets it at each delete that
+ * succeeds, before the future of the request completes. A committing read hands over the future of the transport
+ * itself, so the reader records its end with {@link #trackRead} before it takes in the reply. It also holds the offset
+ * of the last message that the reader handed over from each partition. Any thread reads both, so each is set before
+ * the future that reveals it completes.
  */
 final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     private final ReaderTransport transport;
@@ -92,6 +94,25 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
         consumedOffsets.put(partitionId, offset);
     }
 
+    /**
+     * Tracks the committing read {@code sent}. The returned future completes with its reply once the offset that the
+     * read stored is recorded: the last offset of each section that returned messages, unless a higher one is recorded,
+     * since the server never moves the offset back for a read, even one from an explicit offset below it. The reader
+     * takes in the reply only through the returned future, so {@link #getStoredOffset} covers each batch it hands over
+     * and a later seek records over it. It cancels {@code sent}, so the transport still sees the cancel.
+     */
+    CompletableFuture<List<FetchedMessages>> trackRead(CompletableFuture<List<FetchedMessages>> sent) {
+        return sent.thenApply(sections -> {
+            sections.stream()
+                    .filter(section -> section.status() == FetchedMessages.STATUS_OK
+                            && section.count() > 0
+                            && section.recoveryOperationId().isEmpty())
+                    .forEach(section -> storedOffsets.merge(
+                            section.partitionId(), section.nextOffset().subtract(BigInteger.ONE), BigInteger::max));
+            return sections;
+        });
+    }
+
     @Override
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
         return transport.store(partition, offset, context).thenRun(() -> storedOffsets.put(partition, offset));
@@ -115,23 +136,7 @@ final class ReaderTransportWithOffsetTracker implements ReaderTransport {
     @Override
     public CompletableFuture<List<FetchedMessages>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options) {
-        CompletableFuture<List<FetchedMessages>> read = transport.read(targets, count, commit, options);
-        if (commit) {
-            read.thenAccept(sections -> sections.forEach(this::recordRead));
-        }
-        return read;
-    }
-
-    /**
-     * A committing read stored the offset of the last message of each section that returned messages, unless the
-     * server held a higher one: it never moves the offset back for a read, as one from an explicit offset could.
-     */
-    private void recordRead(FetchedMessages section) {
-        if (section.status() == FetchedMessages.STATUS_OK
-                && section.count() > 0
-                && section.recoveryOperationId().isEmpty()) {
-            storedOffsets.merge(section.partitionId(), section.nextOffset().subtract(BigInteger.ONE), BigInteger::max);
-        }
+        return transport.read(targets, count, commit, options);
     }
 
     @Override

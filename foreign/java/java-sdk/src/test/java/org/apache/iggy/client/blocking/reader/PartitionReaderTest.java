@@ -120,6 +120,20 @@ class PartitionReaderTest {
     }
 
     @Test
+    void shouldReportTheOffsetOfTheLastCommitAsTheLastStoredOffset() throws Exception {
+        var access = PartitionReaderTestAccess.standalone(PollOptions.waitFor(Duration.ofSeconds(1)), 1L);
+        try (PartitionReader reader = PartitionReader.of(access.reader())) {
+            access.answer(access.nextRead(), 1L, 3L, 4L);
+            PolledMessages batch = reader.next(TIMEOUT).orElseThrow();
+            assertThat(reader.lastStoredOffset(1L)).isEmpty();
+
+            reader.commit(batch.checkpointAt(0).orElseThrow());
+
+            assertThat(reader.lastStoredOffset(1L)).contains(BigInteger.valueOf(3));
+        }
+    }
+
+    @Test
     void shouldFailEachCallAfterTheCloseAtOnce() throws Exception {
         var access = PartitionReaderTestAccess.standalone(PollOptions.waitFor(Duration.ofSeconds(1)), 1L);
         PartitionReader reader = PartitionReader.of(access.reader());

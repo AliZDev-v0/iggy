@@ -91,6 +91,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
 import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
 import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
+import static org.apache.iggy.client.async.reader.ReaderSupport.takeLookup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -1139,18 +1140,6 @@ public final class PartitionReader implements AutoCloseable {
                         : CompletableFuture.completedFuture(null));
     }
 
-    private static void takeLookup(Partition partition, Optional<ConsumerOffsetInfo> stored) {
-        partition.startUnresolved = false;
-        partition.startFoundNoOffset = stored.isEmpty();
-        if (stored.isPresent()) {
-            partition.position = PollingStrategy.next();
-            partition.fromRead = false;
-        } else if (partition.position.kind() == PollingKind.Offset) {
-            // The first read stores from the start offset on, so the close moves back before it.
-            partition.baseline = partition.position.value();
-        }
-    }
-
     /**
      * Polls the first message at a position that a fetch does not take, apart from the reads of the groups. The
      * partition then reads from that message, so under {@code OnRead} the close moves back before it. Without a
@@ -1238,13 +1227,14 @@ public final class PartitionReader implements AutoCloseable {
                 transport.read(prepared, count, true, options.deferredOptions());
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        sent.whenCompleteAsync(
+        CompletableFuture<List<FetchedMessages>> recorded = transport.trackRead(sent);
+        recorded.whenCompleteAsync(
                 (sections, error) -> {
                     sends.remove(sent);
                     release(prepared.keySet(), sections, error);
                 },
                 loop);
-        return sent;
+        return recorded;
     }
 
     /**
